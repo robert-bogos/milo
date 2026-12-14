@@ -355,3 +355,5 @@ export default async function init(
     storedQuizState=${storedQuizState}
   />`, el);
 }
+
+// Single-check lab: comment only.
