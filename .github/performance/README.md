@@ -23,6 +23,10 @@ pinned in the workflow (`PERF_TOOLS_REF`).
 - Lighthouse HTML reports of pages that do not pass are kept as `perf-traces-*` artifacts for 7
   days, with the traces of the first two pairs (one in each order), so custom performance marks and
   the LCP element can be checked.
+- After all timed loads finish, the existing Lighthouse reports are read for the LCP element,
+  actual device profile and requests started before observed LCP. The comment summarizes these
+  diagnostics; measurement JSON keeps the per-load details. No observer or instrumentation is
+  injected into the measured page.
 - The tooling, thresholds and perf-tools version come from the base branch, so a pull request
   cannot change its own check. The check uses the base branch as it is when the check starts.
 - Changes outside `libs/` (tests, docs, Nala, tooling) skip the check.
@@ -51,11 +55,21 @@ shows medians and this estimate.
 
 - A page fails only when the same metric regresses in the first round **and** in the re-run.
 - **Runner calibration:** a pair is dropped when either run's Lighthouse `benchmarkIndex` is below
-  80% of the job's median, meaning the runner was unusually slow. With fewer than 7 valid pairs the
-  page is inconclusive (with 7 pairs the smallest possible p is 1/128).
-- **Inconclusive never fails the check.** Causes: too few valid pairs, perf-tools errors, a missing
-  or inconclusive re-run, a page that could not be loaded to check which files it uses, or a page
-  that loads Milo from another host.
+  80% of the job's median, meaning the runner was unusually slow. Each gated metric needs at least
+  7 finite pairs of its own, not just 7 completed loads. Zero differences are valid samples; missing
+  informational TBT does not invalidate LCP or CLS.
+- A missing gated metric is inconclusive, including during confirmation. An independently
+  confirmed regression still fails even if another metric is incomplete.
+- **Incomplete verification is not a pass.** Causes include too few usable metric samples,
+  perf-tools errors, a missing confirmation, failed discovery, source-request metadata that could
+  not be read, or changed files never requested in usable measurements. Unsupported and deleted
+  files also leave verification incomplete, even when other changed files were measured.
+- `PERF_ENFORCE=true` blocks both confirmed regressions and inconclusive verification, with distinct
+  messages. Report-only mode remains nonblocking.
+
+The p-value tests a positive shift against zero; it is not confidence that the true effect exceeds
+10% or 0.005. Limits use unrounded estimates. Close to a limit, finite-sample noise can put the
+estimate on either side: ten pairs cannot guarantee detection of every arbitrarily small crossing.
 
 ## Demo pages
 
@@ -68,12 +82,15 @@ Add a page with real content that uses the changed code to the pull request desc
   aem.live sites and stage hosts load Milo from another host, and `.aem.page` drafts are not
   published.
 - Up to two demo pages. Editing the description re-runs the check.
-- Demo pages decide the result only when no MVP page loads the changed code; otherwise they are
-  shown for reference.
-- If `libs/` changed, no MVP page loads the changed files and there is no demo page, the check fails
-  with *Demo page needed*.
+- All measured demos gate as separate scenarios, even when an MVP requests the same file.
+  File-request overlap cannot establish that the same changed function, block variant or state
+  executes.
+- If a swappable source changed, no MVP page loads the changed files and there is no demo page,
+  the check fails with *Demo page needed*.
 - Production only shows files that are released. When the pull request changes files that are not
   on production yet, demo pages are measured even if they do not request them.
+  Coverage is checked against requests from usable after loads, not discovery or before loads
+  alone: new imports can appear only after the PR files are swapped in.
 - **New blocks** have no "before": publish a Milo page that uses the block. It is checked against
   the green Core Web Vitals bands (median of the runs). CLS above 0.1 fails. LCP above 2.5 s and
   TBT above 200 ms are shown only, because throttled mobile LCP is above 2.5 s on most Adobe pages.
@@ -87,29 +104,39 @@ runner calibration and the production repository.
 | --- | --- |
 | `PERF_CHECKS` | `on` enables the workflow. |
 | `PERF_RUNNER` | Runner label, default `gh-hosted`. |
-| `PERF_ENFORCE` | `true` fails the check on a confirmed regression or a missing demo page. Otherwise the check only reports. |
+| `PERF_ENFORCE` | `true` blocks confirmed regressions, missing required demos and inconclusive verification. Otherwise the check only reports. |
 
 ## Requirements
 
 - Runner access to `github.com` (git and perf-tools), `registry.npmjs.org`, the Chrome download
   (unless Chrome is installed), the measured pages and the third-party hosts they load.
 - US runners. perf-tools warns when the page reports a non-US visitor (for example a cookie banner
-  as LCP); the report shows the warning.
+  as LCP); the report shows the warning and records available document-geography metadata.
+  This adapter uses `runLocal` on Actions, not perf-tools' native US remote workflow: US egress is
+  not independently guaranteed by the adapter.
 - Up to 17 page jobs per round (15 MVP pages and 2 demo pages), each about 7–25 minutes. A check
   takes about 30 minutes, or about an hour when a page is re-measured.
 - Pull requests from forks get a read-only token, so their report is only in the job summary.
 
+GitHub Actions cannot guarantee a five-minute deadline. A fresh no-change control took 28 minutes;
+a positive control with queueing and confirmation took 77 minutes. Viable next steps are dedicated
+runner capacity and a separately agreed smaller canary set or fast static budgets, with the full
+statistical comparison remaining asynchronous. None makes an uncompleted check a pass, and these
+alternatives have not silently replaced the current coverage or thresholds.
+
 ## Validation
 
-Test pull requests on a fork (GitHub-hosted `ubuntu-latest` runners, November 2026) slowed LCP on
-every page by a share of its LCP:
+Historical test pull requests on a fork (GitHub-hosted `ubuntu-latest` runners, November 2026)
+added fixed delays calibrated from the pages' LCP. The following table is an offline regrade of
+those saved measurements under the Hodges-Lehmann estimator, not a fresh run of every final
+workflow revision:
 
 | LCP slowdown | Estimated | Result on the 15 MVP pages |
 | --- | --- | --- |
 | 9% | +8.0% to +9.4% | all pass |
 | 11% | +10.0% to +11.7% | all fail |
 | 12% | +11.0% to +13.2% | all fail |
-| 15% | +13.5% to +16.2% | 13 fail, 2 inconclusive (Lighthouse errors, now ignored) |
+| 15% | +13.5% to +16.2% | 13 fail, 2 inconclusive (late Lighthouse protocol errors, now narrowly guarded) |
 | 20% | +19.4% to +21.9% | all fail |
 
 - Without an LCP change (69 page rounds), the estimate was −0.9% to +0.7% and no page failed on
@@ -121,12 +148,27 @@ every page by a share of its LCP:
 - With the mean instead of the Hodges–Lehmann estimate, 3 pages passed a 12% or 15% slowdown,
   because of one or two unusually slow loads.
 
+Fresh December 14 controls on the previous tooling revision (S11) passed all 15 no-change pages
+and confirmed 13 positive-control failures with no inconclusive pages. The two positive-control
+passes measured +9.992% and +9.793%, below the limit; the old "11%" fixture is no longer uniformly
+11% as live content and baselines change. Creative Cloud Pro confirmed +10.359% and +10.017%,
+demonstrating detection close to the limit. These were reruns: their original workflow definition
+does not validate the latest artifact rules.
+
 ## Limitations
 
 - Lab data, not field data.
 - Only text files (`.js`, `.css`, `.json`, `.html`, `.svg`, `.txt`) are swapped; changed images and
   fonts are listed but not measured. Deleted files are not removed from the page.
 - Discovery does not scroll or click, so code that loads only on interaction is not detected.
+- Source requests are not proof that the changed function executed. Use a demo that exercises the
+  relevant variant or state; inspect its trace when attribution matters.
+- Before-LCP request counts are informational. A slower LCP can move existing requests across the
+  boundary without adding any resources; the diagnostics distinguish these paths from newly
+  observed Milo paths. Overridden scripts can report zero encoded bytes despite nonempty parsed
+  code, so these numbers are not used as transfer-size budgets.
+- The default matrix is mobile only. Desktop, locale, consent and experiment states can select
+  different LCP elements and code paths; mobile results are not a claim of field-wide coverage.
 - perf-tools measures at most 10 pairs per page.
 - CLS is the page's largest burst of layout shifts. A new shift that lands outside that burst
   and is smaller than it leaves CLS unchanged, so it does not fail the check.

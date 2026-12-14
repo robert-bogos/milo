@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { loadConfig } from '../core.js';
 import {
   buildSpec, conciseError, createCertificate, engineWarnings, failureReason, loadSources,
-  measurePage, runsFromResults, startSourceServer,
+  measurePage, pageDiagnostics, runsFromResults, startSourceServer,
 } from '../engine.js';
 
 const root = mkdtempSync(join(tmpdir(), 'perf-engine-test-'));
@@ -107,6 +107,28 @@ describe('perf-ab specs and results', () => {
     );
     assert.equal(failureReason({ status: 'failed', errorKind: 'egress' }), 'egress');
   });
+
+  it('aligns network timestamps with observed LCP instead of comparing different time origins', () => {
+    const lhr = {
+      audits: {
+        metrics: { details: { items: [{ observedLargestContentfulPaintTs: 1100000 }] } },
+        'lcp-breakdown-insight': { details: { items: [{ type: 'node', selector: 'h1', path: 'a' }] } },
+        'network-requests': {
+          details: {
+            debugData: { networkStartTimeTs: 990000 },
+            items: [90, 105, 115].map((time, i) => ({ url: `https://www.adobe.com/libs/${i}.js`, networkRequestTime: time })),
+          },
+        },
+      },
+    };
+    const diagnostics = pageDiagnostics(lhr, 'https://www.adobe.com');
+    assert.equal(diagnostics.requestsBeforeLcp, 2);
+    assert.deepEqual(diagnostics.libsBeforeLcp, ['/libs/0.js', '/libs/1.js']);
+    assert.equal(diagnostics.lcpElement.selector, 'h1');
+    delete lhr.audits['network-requests'].details.debugData.networkStartTimeTs;
+    assert.equal(pageDiagnostics(lhr, 'https://www.adobe.com').requestsBeforeLcp, null);
+    assert.equal(pageDiagnostics({}, 'https://www.adobe.com').lcpElement, null);
+  });
 });
 
 describe('source server', () => {
@@ -150,8 +172,11 @@ export async function runLocal({ spec, out, measurePair }) {
     mkdirSync(join(out, file, '..'), { recursive: true });
     writeFileSync(join(out, file), JSON.stringify(data));
   };
-  write('pair1/before/run.json', { sourcesServed: [] });
-  write('pair1/after/run.json', { sourcesServed: served });
+  write('pair1/before/run.json', { sourcesServed: url.includes('/before-only') ? served : [] });
+  if (!url.includes('/missing-meta')) {
+    const unserved = url.includes('/slow-only') || url.includes('/before-only');
+    write('pair1/after/run.json', { sourcesServed: unserved ? [] : served });
+  }
   const metrics = (lcp) => ({ LCP: lcp, CLS: 0, TBT: 10, FCP: 900, SI: 1500 });
   const results = {
     status: 'ok',
@@ -168,6 +193,37 @@ export async function runLocal({ spec, out, measurePair }) {
     jobs: job.calls,
     spec,
   };
+  if (url.includes('/slow-only')) {
+    results.pairs.push({
+      index: 2, before: metrics(3000), after: metrics(3100),
+      job: { benchmarkIndexes: { before: 100, after: 100 } },
+    });
+    results.runs.push(
+      { variant: 'before', pair: 2, dir: 'pair2/before' },
+      { variant: 'after', pair: 2, dir: 'pair2/after' },
+    );
+    write('pair2/before/run.json', { sourcesServed: [] });
+    write('pair2/after/run.json', { sourcesServed: served });
+  }
+  results.runs.forEach((run) => {
+    const before = run.variant === 'before';
+    const lcp = before ? 3000 : 3100;
+    write(run.dir + '/report.json', {
+      audits: {
+        metrics: { details: { items: [{ observedLargestContentfulPaintTs: 1000000 + lcp * 1000 }] } },
+        'lcp-breakdown-insight': { details: { items: [{
+          type: 'node', selector: before ? 'h1' : 'img', path: before ? 'a' : 'b',
+        }] } },
+        'network-requests': { details: {
+          debugData: { networkStartTimeTs: 1000000 },
+          items: [
+            { url: new URL(url).origin + '/libs/a.js', networkRequestTime: 100 },
+            { url: new URL(url).origin + '/libs/late.css', networkRequestTime: 3050 },
+          ],
+        } },
+      },
+    });
+  });
   write('results.json', results);
   return results;
 }
@@ -220,6 +276,10 @@ describe('measurePage', () => {
     assert.deepEqual(result.runs.map((run) => [run.variant, run.metrics.lcp]), [['a', 3000], ['b', 3100]]);
     assert.deepEqual(result.engine, { status: 'ok', error: undefined, rejected: 0, lighthouseVersion: '13.6.0', chromeVersion: '140.0.0.0' });
     assert.deepEqual(result.warnings, []);
+    assert.equal(result.diagnostics[0].lcpElement.selector, 'h1');
+    assert.equal(result.diagnostics[1].lcpElement.selector, 'img');
+    assert.deepEqual(result.diagnostics[1].newMiloPaths, []);
+    assert.deepEqual(result.diagnostics[1].boundaryCrossings, ['/libs/late.css']);
     const results = JSON.parse(readFileSync(join(root, 'work', 'photoshop', 'perf-ab', 'results.json'), 'utf8'));
     assert.equal(results.attempts, 2);
     assert.deepEqual(results.jobs, [
@@ -232,7 +292,25 @@ describe('measurePage', () => {
 
   it('is inconclusive when the changed files were never requested', async () => {
     const result = await measure('unused', 'https://www.adobe.com/unused.html');
-    assert.equal(result.error, 'the changed files were not requested during the measured loads');
+    assert.equal(result.error, 'the changed files were not requested during usable after loads');
+  });
+
+  it('does not claim coverage when a changed source was requested only before the PR', async () => {
+    const result = await measure('before-only', 'https://www.adobe.com/before-only.html');
+    assert.deepEqual(result.served, []);
+    assert.equal(result.error, 'the changed files were not requested during usable after loads');
+  });
+
+  it('does not count sources requested only in discarded CPU-slow pairs', async () => {
+    const result = await measure('slow-only', 'https://www.adobe.com/slow-only.html');
+    assert.deepEqual(result.served, []);
+    assert.equal(result.diagnostics.length, 2);
+    assert.equal(result.error, 'the changed files were not requested during usable after loads');
+  });
+
+  it('reports missing accepted-run metadata rather than treating it as proof of no requests', async () => {
+    const result = await measure('missing-meta', 'https://www.adobe.com/missing-meta.html');
+    assert.match(result.error, /source request metadata is unavailable: ENOENT/);
   });
 
   it('reports why perf-tools failed', async () => {

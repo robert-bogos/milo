@@ -171,6 +171,22 @@ export function classifyPage({ discovery, origin, changedPaths, unsupported = []
   return { status: 'measure', hits };
 }
 
+export function measurementEntries(pages, newBlocks = []) {
+  const blocks = newBlocks.map((name) => name.toLowerCase());
+  return pages.filter((page) => page.status === 'measure').map((page) => {
+    const afterOnly = page.kind === 'demo' && page.hits.some((path) => blocks
+      .some((name) => path.startsWith(`/libs/blocks/${name}/`) || path.startsWith(`/libs/c2/blocks/${name}/`)));
+    return {
+      id: page.id,
+      label: page.label,
+      kind: afterOnly ? 'after-only' : 'compare',
+      gate: true,
+      round: 1,
+      url: page.url,
+    };
+  });
+}
+
 function benchmarkFloor(indexes, { benchmarkIndexRatio = 0, minBenchmarkIndex = 0 }) {
   const known = indexes.filter((value) => Number.isFinite(value) && value > 0);
   const reference = known.length ? median(known) : NaN;
@@ -222,7 +238,7 @@ export function selectRuns(runs, config = {}) {
   };
 }
 
-export function compareMetric(pairs, key, metric, alpha) {
+export function compareMetric(pairs, key, metric, alpha, minPairs = 1) {
   const usable = pairs.filter((pair) => Number.isFinite(pair.a.metrics?.[key])
     && Number.isFinite(pair.b.metrics?.[key]));
   const differences = usable.map((pair) => pair.b.metrics[key] - pair.a.metrics[key]);
@@ -234,8 +250,10 @@ export function compareMetric(pairs, key, metric, alpha) {
   const limit = Math.max((metric.relative || 0) * before, metric.absolute || 0);
   const exceeds = usable.length > 0 && delta > limit;
   const significant = p < alpha;
+  const complete = usable.length >= minPairs;
   return {
     pairs: usable.length,
+    complete,
     n,
     before,
     after,
@@ -245,9 +263,16 @@ export function compareMetric(pairs, key, metric, alpha) {
     p,
     exceeds,
     significant,
-    regression: exceeds && significant,
+    regression: complete && exceeds && significant,
     gate: Boolean(metric.gate),
   };
+}
+
+function incompleteMetricReason(metrics, config, samples) {
+  return Object.entries(metrics)
+    .filter(([, metric]) => metric.gate && !metric.complete)
+    .map(([key, metric]) => `${config.metrics[key]?.label || key.toUpperCase()}: only ${metric[samples]} usable ${samples} (need ${config.minPairs})`)
+    .join('; ');
 }
 
 function evaluateAfterOnly(result, config) {
@@ -257,6 +282,8 @@ function evaluateAfterOnly(result, config) {
     kind: result.kind,
     gate: result.gate,
     warnings: result.warnings || [],
+    served: result.served || [],
+    diagnostics: result.diagnostics || [],
     discarded: slow.length,
     failedRuns: incomplete.length,
     benchmarkIndex: reference,
@@ -275,22 +302,38 @@ function evaluateAfterOnly(result, config) {
       gate: Boolean(band.gate),
       exceeds: value > band.value,
       runs: values.length,
+      complete: values.length >= config.minPairs,
     };
   });
-  const regressed = Object.keys(metrics).filter((key) => metrics[key].exceeds && metrics[key].gate);
+  const regressed = Object.keys(metrics)
+    .filter((key) => metrics[key].complete && metrics[key].exceeds && metrics[key].gate);
   const informational = Object.keys(metrics)
-    .filter((key) => metrics[key].exceeds && !metrics[key].gate);
-  let status = 'pass';
+    .filter((key) => metrics[key].complete && metrics[key].exceeds && !metrics[key].gate);
+  const reason = incompleteMetricReason(metrics, config, 'runs');
+  let status = reason ? 'inconclusive' : 'pass';
   if (regressed.length) status = result.gate ? 'fail' : 'warn';
   return {
-    ...base, status, regressed, informational, metrics, runs: valid.length,
+    ...base,
+    status,
+    reason: reason || undefined,
+    regressed,
+    informational,
+    metrics,
+    runs: valid.length,
   };
 }
 
 export function evaluateResult(result, config) {
   if (!result) return { status: 'inconclusive', reason: 'no measurement was uploaded', regressed: [] };
   const { id, kind, gate } = result;
-  const base = { id, kind, gate, warnings: result.warnings || [] };
+  const base = {
+    id,
+    kind,
+    gate,
+    warnings: result.warnings || [],
+    served: result.served || [],
+    diagnostics: result.diagnostics || [],
+  };
   if (result.error) return { ...base, status: 'inconclusive', reason: result.error, regressed: [] };
   if (result.kind === 'after-only') return evaluateAfterOnly(result, config);
   const { valid, slow, incomplete, reference } = selectPairs(result.runs, config);
@@ -305,16 +348,23 @@ export function evaluateResult(result, config) {
   }
   const metrics = {};
   Object.entries(config.metrics).forEach(([key, metric]) => {
-    metrics[key] = compareMetric(valid, key, metric, config.alpha);
+    metrics[key] = compareMetric(valid, key, metric, config.alpha, config.minPairs);
   });
   const regressed = Object.keys(metrics)
     .filter((key) => metrics[key].regression && metrics[key].gate);
   const informational = Object.keys(metrics)
     .filter((key) => metrics[key].regression && !metrics[key].gate);
-  let status = 'pass';
+  const reason = incompleteMetricReason(metrics, config, 'pairs');
+  let status = reason ? 'inconclusive' : 'pass';
   if (regressed.length) status = result.gate ? 'fail' : 'warn';
   return {
-    ...base, status, regressed, informational, metrics, pairs: valid.length,
+    ...base,
+    status,
+    reason: reason || undefined,
+    regressed,
+    informational,
+    metrics,
+    pairs: valid.length,
   };
 }
 
@@ -322,22 +372,49 @@ export function evaluateResult(result, config) {
 export function confirmVerdict(first, second) {
   if (first.status !== 'fail') return { ...first, first };
   if (!second) return { ...first, status: 'inconclusive', reason: 'the confirmation run did not finish', first };
-  if (second.status === 'inconclusive') {
-    return { ...first, status: 'inconclusive', reason: `confirmation run: ${second.reason}`, first, second };
-  }
-  const confirmed = first.regressed.filter((key) => second.regressed.includes(key));
+  const confirmed = first.regressed.filter((key) => second.regressed?.includes(key));
   if (confirmed.length) return { ...second, status: 'fail', regressed: confirmed, first, second };
+  if (second.status === 'inconclusive') {
+    return { ...second, status: 'inconclusive', reason: `confirmation run: ${second.reason}`, first, second };
+  }
+  const unverified = [
+    ...first.regressed.filter((key) => second.metrics?.[key]?.complete === false),
+    ...second.regressed.filter((key) => first.metrics?.[key]?.complete === false),
+  ];
+  if (unverified.length) {
+    return {
+      ...second,
+      status: 'inconclusive',
+      reason: `${unverified.join(', ').toUpperCase()} could not be compared in both rounds`,
+      first,
+      second,
+    };
+  }
   return {
-    ...first, status: 'pass', unconfirmed: first.regressed, regressed: [], first, second,
+    ...second, status: 'pass', unconfirmed: first.regressed, regressed: [], first, second,
   };
+}
+
+export function measurementCoverage(plan, verdicts) {
+  const normalize = (path) => `/${path.replace(/^\/+/, '')}`.toLowerCase();
+  const unmeasurable = [...new Set([
+    ...(plan.sources?.unsupported || []), ...(plan.sources?.deleted || []),
+  ].map(normalize))];
+  const requested = new Set(verdicts.filter((verdict) => verdict.gate !== false)
+    .flatMap((verdict) => verdict.served || []).map(normalize));
+  const uncovered = (plan.changed || [])
+    .filter((path) => !unmeasurable.includes(path) && !requested.has(path));
+  return { uncovered, unmeasurable };
 }
 
 export function overallStatus(plan, verdicts) {
   if (plan.status === 'error') return 'inconclusive';
   if (plan.policy) return 'fail';
   if (verdicts.some((verdict) => verdict.status === 'fail')) return 'fail';
+  const { uncovered, unmeasurable } = measurementCoverage(plan, verdicts);
   if (verdicts.some((verdict) => verdict.status === 'inconclusive')
-    || plan.pages?.some((page) => page.status === 'error')) return 'inconclusive';
+    || plan.pages?.some((page) => page.status === 'error')
+    || uncovered.length || unmeasurable.length) return 'inconclusive';
   if (plan.status === 'skip') return 'skipped';
   return 'pass';
 }
@@ -357,8 +434,8 @@ function formatValue(key, value) {
 function formatDelta(key, metric) {
   if (!metric || !Number.isFinite(metric.delta)) return 'n/a';
   const sign = metric.delta >= 0 ? '+' : '−';
-  if (key === 'cls') return `${sign}${Math.abs(metric.delta).toFixed(3)}`;
-  const relative = Number.isFinite(metric.relative) ? ` (${sign}${Math.abs(metric.relative * 100).toFixed(1)}%)` : '';
+  if (key === 'cls') return `${sign}${Math.abs(metric.delta).toFixed(4)}`;
+  const relative = Number.isFinite(metric.relative) ? ` (${sign}${Math.abs(metric.relative * 100).toFixed(2)}%)` : '';
   return `${sign}${Math.round(Math.abs(metric.delta)).toLocaleString('en-US')} ms${relative}`;
 }
 
@@ -431,10 +508,54 @@ function methodLine(plan, config) {
     + `A page fails when ${lcp.label} is more than ${Math.round(lcp.relative * 100)}% slower `
     + `(or CLS rises by more than ${cls.absolute}) and a one-sided Wilcoxon signed-rank test gives p < ${config.alpha}, `
     + 'both in the first run and in a re-run. Values are medians; Δ is the Hodges–Lehmann estimate '
-    + 'of the paired differences, which a single outlier load cannot skew.</sub>';
+    + 'of the paired differences, reducing the influence of isolated outlier loads. '
+    + 'Limits use unrounded estimates. The p-value tests a positive shift, not whether the true '
+    + 'shift exceeds the practical limit.</sub>';
 }
 
 const fileList = (paths, max = 5) => `${paths.slice(0, max).map((path) => `\`${path}\``).join(', ')}${paths.length > max ? ` and ${paths.length - max} more` : ''}`;
+
+function diagnosticLines(verdicts, labels) {
+  const rows = [];
+  const target = (records) => {
+    const counts = new Map();
+    records.filter((record) => record.lcpElement).forEach(({ lcpElement: node }) => {
+      const key = `${node.path || ''}:${node.selector}`;
+      const previous = counts.get(key);
+      counts.set(key, { selector: node.selector, count: (previous?.count || 0) + 1 });
+    });
+    if (!counts.size) return 'n/a';
+    const main = [...counts.values()].sort((a, b) => b.count - a.count)[0];
+    const text = main.selector.slice(0, 120).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
+    const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) || []).map((run) => run.length)) + 1);
+    return `${fence} ${text} ${fence} (${main.count}/${records.length}${counts.size > 1 ? `; ${counts.size} targets` : ''})`;
+  };
+  const requests = (records) => {
+    const values = records.map((record) => record.requestsBeforeLcp).filter(Number.isFinite);
+    return values.length ? `${median(values)} (${values.length}/${records.length})` : 'n/a';
+  };
+  const paths = (records, key) => {
+    const values = records.map((record) => record[key]).filter(Array.isArray);
+    return values.length ? new Set(values.flat()).size : 'n/a';
+  };
+  verdicts.forEach((verdict) => {
+    [verdict.first || verdict, verdict.second].forEach((round, index) => {
+      if (!round?.diagnostics?.length) return;
+      const before = round.diagnostics.filter((record) => record.variant === 'before');
+      const after = round.diagnostics.filter((record) => record.variant === 'after');
+      rows.push(`| ${labels.get(verdict.id) || verdict.id} r${index + 1} | ${target(before)} → ${target(after)} | ${requests(before)} → ${requests(after)} | ${paths(after, 'newMiloPaths')} / ${paths(after, 'boundaryCrossings')} |`);
+    });
+  });
+  if (!rows.length) return [];
+  return [
+    '', '<details><summary>LCP elements and network diagnostics</summary>', '',
+    '| Page / round | Most frequent LCP element before → after | Requests started before observed LCP (median) | Milo paths new / crossing LCP |',
+    '|:--|:--|:--|:--|',
+    ...rows, '',
+    'Counts in parentheses are available loads / usable loads; element counts show the most frequent target. Milo path counts are unique across pairs. A path crossing the LCP boundary was already requested before the change. These diagnostics are informational, not changed-function coverage or proof that extra requests caused the slowdown. Exact selectors, paths and profiles are in the measurement JSON.',
+    '', '</details>', '',
+  ];
+}
 
 function noteLines(plan, verdicts, config) {
   const lines = [];
@@ -447,21 +568,30 @@ function noteLines(plan, verdicts, config) {
   });
   (plan.demo?.rejected || []).forEach((item) => lines.push(`⚠️ Demo URL ${item.url} was ignored: ${item.reason}.`));
   const { unsupported = [], deleted = [] } = plan.sources || {};
-  if (unsupported.length) lines.push(`ℹ️ Only text files can be swapped in, so these changes were not measured: ${fileList(unsupported)}.`);
-  if (deleted.length) lines.push(`ℹ️ Deleting files cannot be emulated (production still serves them): ${fileList(deleted)}.`);
+  if (unsupported.length) lines.push(`⚠️ Only text files can be swapped in, so these changes were not measured: ${fileList(unsupported)}.`);
+  if (deleted.length) lines.push(`⚠️ Deleting files cannot be emulated (production still serves them): ${fileList(deleted)}.`);
+  const { uncovered } = measurementCoverage(plan, verdicts);
+  if (uncovered.length) {
+    lines.push(`⚠️ Changed files not requested in any usable measurement: ${fileList(uncovered)}. Add a demo that exercises the missing scenario; verification is incomplete.`);
+  }
   if (plan.unreleased?.length) {
     lines.push(`ℹ️ ${fileList(plan.unreleased)} ${plan.unreleased.length > 1 ? 'are' : 'is'} not on production yet, so pages that load ${plan.unreleased.length > 1 ? 'them' : 'it'} cannot be detected; demo pages were measured regardless.`);
   }
   (plan.notes || []).forEach((note) => lines.push(`ℹ️ ${note}`));
   const labels = new Map((plan.entries || []).map((entry) => [entry.id, entry.label]));
+  lines.push(...diagnosticLines(verdicts, labels));
   verdicts.forEach((verdict) => {
     const seen = new Set();
     [verdict.first, verdict.second, verdict].filter(Boolean).flatMap((item) => item.warnings || [])
       .filter((warning) => !seen.has(warning.kind) && seen.add(warning.kind))
       .forEach((warning) => lines.push(`ℹ️ ${labels.get(verdict.id) || verdict.id}: perf-tools warned \`${warning.kind}\`${warning.message ? `: ${warning.message}` : ''}`));
+    if (verdict.reason && verdict.status !== 'inconclusive') {
+      lines.push(`⚠️ ${labels.get(verdict.id) || verdict.id}: ${verdict.reason}.`);
+    }
   });
   const discarded = verdicts
-    .reduce((sum, verdict) => sum + ((verdict.first || verdict).discarded || 0), 0);
+    .reduce((sum, verdict) => sum + ((verdict.first || verdict).discarded || 0)
+      + (verdict.second?.discarded || 0), 0);
   if (discarded) {
     lines.push(`ℹ️ ${discarded} pair(s) were discarded because the runner was unusually slow (Lighthouse benchmarkIndex below ${Math.round(config.benchmarkIndexRatio * 100)}% of the job median).`);
   }
@@ -482,7 +612,7 @@ export function renderReport({ plan, verdicts = [], config, enforce = false, run
   const headline = policyOnly ? '❌ Demo page needed' : HEADLINES[status];
   const lines = [
     REPORT_MARKER,
-    `### ${headline}${status === 'fail' && !enforce ? ' (report only, not blocking)' : ''}`,
+    `### ${headline}${['fail', 'inconclusive'].includes(status) && !enforce ? ' (report only, not blocking)' : ''}`,
     '',
     methodLine(plan, config),
     '',

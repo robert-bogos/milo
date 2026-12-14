@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   REPORT_MARKER, classifyChanges, classifyPage, confirmVerdict, evaluateResult, libsPaths,
-  loadConfig, parseDemoUrls, parseNameStatus, renderReport, validateDemoUrl,
+  loadConfig, measurementEntries, parseDemoUrls, parseNameStatus, renderReport, validateDemoUrl,
 } from '../core.js';
 
 const config = loadConfig();
@@ -148,6 +148,24 @@ describe('page discovery', () => {
 });
 
 describe('evaluateResult', () => {
+  it('distinguishes small shifts on either side of the practical thresholds', () => {
+    [0.099, 0.1, 0.1001, 0.101, 0.105, 0.11].forEach((shift) => {
+      const before = lcps.map(() => ({ lcp: 3000, cls: 0 }));
+      const after = before.map(() => ({ lcp: 3000 + 3000 * shift, cls: 0 }));
+      const verdict = evaluateResult(compareResult(before, after), config);
+      assert.equal(verdict.status, shift > 0.1 ? 'fail' : 'pass', `LCP shift ${shift}`);
+    });
+    [0.005, 0.005001].forEach((cls) => {
+      const before = lcps.map(() => ({ lcp: 3000, cls: 0 }));
+      const after = before.map(() => ({ lcp: 3000, cls }));
+      assert.equal(
+        evaluateResult(compareResult(before, after), config).status,
+        cls > config.metrics.cls.absolute ? 'fail' : 'pass',
+        `CLS shift ${cls}`,
+      );
+    });
+  });
+
   it('fails a consistent LCP slowdown above the threshold', () => {
     const verdict = evaluateResult(compareResult(
       lcps.map((lcp) => ({ lcp })),
@@ -232,6 +250,38 @@ describe('evaluateResult', () => {
     assert.equal(evaluateResult({ ...result, error: 'setup' }, config).reason, 'setup');
   });
 
+  it('requires enough finite samples for each gated metric, not just complete loads', () => {
+    ['lcp', 'cls'].forEach((key) => {
+      const samples = lcps.map(() => ({ [key]: null }));
+      const verdict = evaluateResult(compareResult(samples, samples), config);
+      assert.equal(verdict.status, 'inconclusive');
+      assert.match(verdict.reason, /only 0 usable pairs \(need 7\)/);
+    });
+    const samples = [...lcps, 3040, 2990, 3060];
+    const verdict = evaluateResult(compareResult(
+      samples.map((lcp, i) => ({ lcp: i < 6 ? lcp : null })),
+      samples.map((lcp, i) => ({ lcp: i < 6 ? lcp * 1.11 : null })),
+    ), config);
+    assert.equal(verdict.status, 'inconclusive');
+    assert.equal(verdict.metrics.lcp.pairs, 6);
+    assert.equal(verdict.metrics.lcp.regression, false);
+  });
+
+  it('keeps zero differences valid and does not hide an independently measured regression', () => {
+    const samples = lcps.map(() => ({ cls: 0, tbt: null }));
+    const unchanged = evaluateResult(compareResult(samples, samples), config);
+    assert.equal(unchanged.status, 'pass');
+    assert.equal(unchanged.metrics.cls.complete, true);
+    assert.equal(unchanged.metrics.cls.n, 0);
+    const regressed = evaluateResult(compareResult(
+      lcps.map((lcp) => ({ lcp, cls: null })),
+      lcps.map((lcp) => ({ lcp: lcp * 1.11, cls: null })),
+    ), config);
+    assert.equal(regressed.status, 'fail');
+    assert.deepEqual(regressed.regressed, ['lcp']);
+    assert.match(regressed.reason, /CLS: only 0 usable pairs/);
+  });
+
   it('checks new blocks against the green bands, gating only CLS by default', () => {
     const runs = lcps.map((lcp, i) => run('b', i, { lcp: 4000, cls: 0.02, tbt: 900 }));
     const passing = evaluateResult({ id: 'demo-1', kind: 'after-only', gate: true, runs }, config);
@@ -241,6 +291,10 @@ describe('evaluateResult', () => {
     const failing = evaluateResult({ id: 'demo-1', kind: 'after-only', gate: true, runs }, config);
     assert.equal(failing.status, 'fail');
     assert.deepEqual(failing.regressed, ['cls']);
+    runs.forEach((sample) => { sample.metrics.cls = null; });
+    const missing = evaluateResult({ id: 'demo-1', kind: 'after-only', gate: true, runs }, config);
+    assert.equal(missing.status, 'inconclusive');
+    assert.match(missing.reason, /CLS: only 0 usable runs/);
   });
 });
 
@@ -261,6 +315,33 @@ describe('confirmVerdict', () => {
     assert.equal(confirmVerdict(fail(['lcp']), { status: 'inconclusive', reason: 'x' }).status, 'inconclusive');
     assert.equal(confirmVerdict({ status: 'pass', regressed: [] }).status, 'pass');
   });
+
+  it('cannot clear a regression with a different failing metric while its samples are missing', () => {
+    const first = evaluateResult(compareResult(
+      lcps.map((lcp) => ({ lcp })),
+      lcps.map((lcp) => ({ lcp: lcp * 1.11 })),
+    ), config);
+    const second = evaluateResult(compareResult(
+      lcps.map(() => ({ lcp: null })),
+      lcps.map(() => ({ lcp: null, cls: 0.03 })),
+    ), config);
+    assert.deepEqual(second.regressed, ['cls']);
+    assert.equal(confirmVerdict(first, second).status, 'inconclusive');
+    assert.equal(confirmVerdict(second, first).status, 'inconclusive');
+  });
+
+  it('preserves a confirmed regression even if another gated metric is incomplete', () => {
+    const verdict = evaluateResult(compareResult(
+      lcps.map((lcp) => ({ lcp, cls: null })),
+      lcps.map((lcp) => ({ lcp: lcp * 1.11, cls: null })),
+    ), config);
+    assert.equal(confirmVerdict(verdict, verdict).status, 'fail');
+    const missing = evaluateResult(compareResult(
+      lcps.map(() => ({ lcp: null })),
+      lcps.map(() => ({ lcp: null })),
+    ), config);
+    assert.equal(confirmVerdict(verdict, missing).status, 'inconclusive');
+  });
 });
 
 describe('renderReport', () => {
@@ -279,7 +360,7 @@ describe('renderReport', () => {
     assert.ok(report.body.startsWith(REPORT_MARKER));
     assert.match(report.body, /### ❌ Performance regression confirmed \(report only, not blocking\)/);
     assert.match(report.body, /Before: merge base `abcdef0` · After: `0123456`/);
-    assert.match(report.body, /\| \[Photoshop\]\(https:\/\/www\.adobe\.com\/products\/photoshop\.html\) \| 3,010 ms → 3,612 ms \| \+603 ms \(\+20\.0%\) \| 0\.008 \|/);
+    assert.match(report.body, /\| \[Photoshop\]\(https:\/\/www\.adobe\.com\/products\/photoshop\.html\) \| 3,010 ms → 3,612 ms \| \+603 ms \(\+20\.02%\) \| 0\.008 \|/);
     assert.match(report.body, /Values are medians; Δ is the Hodges–Lehmann estimate/);
     assert.match(report.body, /LCP regression, confirmed by re-run/);
     assert.match(report.body, /`perf-traces-\*` artifacts/);
@@ -299,6 +380,18 @@ describe('renderReport', () => {
     assert.match(body, /TBT n\/a: Lighthouse measures TBT up to Time to Interactive/);
   });
 
+  it('does not round observed below- and above-limit LCP changes to the same 10.0 percent', () => {
+    const samples = lcps.map(() => ({ lcp: 3000 }));
+    [0.09992, 0.10017].forEach((shift) => {
+      const after = samples.map(() => ({ lcp: 3000 * (1 + shift) }));
+      const first = evaluateResult(compareResult(samples, after, { id: entry.id }), config);
+      const verdict = confirmVerdict(first, first);
+      const { body, status } = renderReport({ plan, verdicts: [verdict], config });
+      assert.equal(status, shift > 0.1 ? 'fail' : 'pass');
+      assert.ok(body.includes(shift > 0.1 ? '+10.02%' : '+9.99%'));
+    });
+  });
+
   it('explains unreproduced slowdowns, files that were not swapped and perf-tools warnings', () => {
     const warned = { ...failing, warnings: [{ kind: 'environment-variability', message: 'spread' }] };
     const passed = { ...confirmVerdict(warned, { status: 'pass', regressed: [] }), id: 'photoshop', kind: 'compare' };
@@ -311,13 +404,76 @@ describe('renderReport', () => {
       verdicts: [passed],
       config,
     });
-    assert.equal(report.status, 'pass');
+    assert.equal(report.status, 'inconclusive');
     assert.match(report.body, /LCP slower, but not reproduced on re-run/);
     assert.match(report.body, /so these changes were not measured: `libs\/img\/logo\.png`/);
     assert.match(report.body, /Deleting files cannot be emulated \(production still serves them\): `libs\/old\.js`/);
     assert.match(report.body, /`libs\/features\/new\.js` is not on production yet/);
     assert.match(report.body, /Photoshop: perf-tools warned `environment-variability`: spread/);
     assert.doesNotMatch(report.body, /perf-traces/);
+  });
+
+  it('gates a demo slowdown even when an MVP requests the same changed file', () => {
+    const paths = ['/libs/utils/utils.js'];
+    const pages = [
+      { ...entry, kind: 'mvp', status: 'measure', hits: paths },
+      {
+        id: 'demo-1', label: 'Targeted demo', url: `${WWW}/demo.html`, kind: 'demo', status: 'measure', hits: paths,
+      },
+    ];
+    const entries = measurementEntries(pages);
+    const samples = lcps.map((lcp) => ({ lcp }));
+    const verdicts = entries.map((item) => {
+      const ratio = item.id === 'demo-1' ? 1.11 : 1;
+      const after = samples.map(({ lcp }) => ({ lcp: lcp * ratio }));
+      const result = compareResult(samples, after, { ...item, served: paths });
+      const first = evaluateResult(result, config);
+      return confirmVerdict(first, first);
+    });
+    const reportPlan = { ...plan, changed: paths, pages, entries };
+    const report = renderReport({ plan: reportPlan, verdicts, config });
+    assert.equal(report.status, 'fail');
+    assert.match(report.body, /Targeted demo/);
+    assert.match(report.body, /LCP regression, confirmed by re-run/);
+    assert.doesNotMatch(report.body, /reference only/);
+  });
+
+  it('reports incomplete changed-file coverage instead of a partial green', () => {
+    const paths = ['/libs/utils/utils.js', '/libs/blocks/accordion/accordion.js'];
+    const samples = lcps.map((lcp) => ({ lcp }));
+    const result = compareResult(samples, samples, { id: entry.id, served: paths.slice(0, 1) });
+    const partial = evaluateResult(result, config);
+    const report = renderReport({ plan: { ...plan, changed: paths }, verdicts: [partial], config });
+    assert.equal(report.status, 'inconclusive');
+    assert.match(report.body, /Changed files not requested in any usable measurement: `\/libs\/blocks\/accordion\/accordion.js`/);
+    const covered = { ...partial, served: paths };
+    assert.equal(renderReport({ plan: { ...plan, changed: paths }, verdicts: [covered], config }).status, 'pass');
+    const first = { ...failing, served: paths };
+    const final = confirmVerdict(first, partial);
+    assert.equal(renderReport({ plan: { ...plan, changed: paths }, verdicts: [final], config }).status, 'inconclusive');
+  });
+
+  it('shows qualified LCP and request diagnostics without turning boundary crossings into failures', () => {
+    const samples = lcps.map((lcp) => ({ lcp }));
+    const diagnostics = [
+      { pair: 1, variant: 'before', lcpElement: { selector: 'h1', path: 'a' }, requestsBeforeLcp: 2 },
+      {
+        pair: 1,
+        variant: 'after',
+        lcpElement: { selector: 'img[data-label="a|`b"]', path: 'b' },
+        requestsBeforeLcp: 3,
+        newMiloPaths: [],
+        boundaryCrossings: ['/libs/late.js'],
+      },
+    ];
+    const result = compareResult(samples, samples, { id: entry.id, diagnostics });
+    const verdict = evaluateResult(result, config);
+    const report = renderReport({ plan, verdicts: [verdict], config });
+    assert.equal(report.status, 'pass');
+    assert.match(report.body, /<summary>LCP elements and network diagnostics<\/summary>/);
+    assert.match(report.body, /2 \(1\/1\) → 3 \(1\/1\) \| 0 \/ 1/);
+    assert.ok(report.body.includes('a\\|`b'));
+    assert.match(report.body, /not changed-function coverage/);
   });
 
   it('asks for a demo page, and is inconclusive when pages could not be checked', () => {

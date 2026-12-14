@@ -2,8 +2,9 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
-  classifyChanges, classifyPage, confirmVerdict, evaluateResult, isRuntimePath, loadConfig, pageUrl,
-  parseDemoUrls, parseNameStatus, planSources, renderReport, validateDemoUrl,
+  classifyChanges, classifyPage, confirmVerdict, evaluateResult, isRuntimePath, loadConfig,
+  measurementCoverage, measurementEntries, pageUrl, parseDemoUrls, parseNameStatus, planSources,
+  renderReport, validateDemoUrl,
 } from './core.js';
 import { pullRequest, upsertComment } from './github.js';
 import { createGit, existingPaths, fetchProduction, materializeSources } from './sources.js';
@@ -44,13 +45,6 @@ async function currentBody(event) {
     }
   }
   return event.pull_request.body || '';
-}
-
-// Hits are lowercase. Discovery also lists 404s, so production pages that already use an
-// unreleased block show its files.
-function hasNewBlock(page, newBlocks) {
-  return page.hits.some((path) => newBlocks.map((name) => name.toLowerCase())
-    .some((name) => path.startsWith(`/libs/blocks/${name}/`) || path.startsWith(`/libs/c2/blocks/${name}/`)));
 }
 
 async function buildPlan(result, event) {
@@ -133,22 +127,13 @@ async function buildPlan(result, event) {
 
   const mvp = result.pages.filter((page) => page.kind === 'mvp');
   const mvpAffected = mvp.some((page) => page.status === 'measure');
-  if (!mvpAffected && !mvp.some((page) => page.status === 'error') && !result.demo.urls.length) {
+  if (sources.changed.some((path) => sources.after[path]) && !mvpAffected
+    && !mvp.some((page) => page.status === 'error') && !result.demo.urls.length) {
     result.policy = 'None of the MVP pages load the changed code. Add a page that uses it to the pull request description, for example `Demo: https://www.adobe.com/<page>.html` or a published `Demo: https://main--milo--adobecom.aem.live/drafts/<page>`. Editing the description re-runs the check.';
   }
-  result.entries = result.pages.filter((page) => page.status === 'measure').map((page) => {
-    const afterOnly = page.kind === 'demo' && hasNewBlock(page, result.newBlocks);
-    return {
-      id: page.id,
-      label: page.label,
-      kind: afterOnly ? 'after-only' : 'compare',
-      gate: page.kind === 'mvp' || afterOnly || !mvpAffected,
-      round: 1,
-      url: page.url,
-    };
-  });
-  if (result.entries.some((entry) => !entry.gate)) {
-    result.notes.push('Demo pages are shown for reference because MVP pages load the changed code.');
+  result.entries = measurementEntries(result.pages, result.newBlocks);
+  if (result.entries.some((entry) => entry.id.startsWith('demo-'))) {
+    result.notes.push('Author-provided demos gate as separate scenarios: requesting the same files as an MVP page does not prove that the same code executes.');
   }
   result.status = result.entries.length ? 'measure' : 'skip';
   if (!result.entries.length && !result.policy) {
@@ -283,7 +268,7 @@ async function report() {
   const { status, body } = renderReport({ plan, verdicts, config, enforce, runUrl });
   log(body);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${body}\n`);
-  writeJson(join(outDir, 'report.json'), { status, enforce, verdicts });
+  writeJson(join(outDir, 'report.json'), { status, enforce, coverage: measurementCoverage(plan, verdicts), verdicts });
   if (token) {
     try {
       await upsertComment({
@@ -297,8 +282,10 @@ async function report() {
       log(`Could not comment on the pull request (${error.message}); the report is in the job summary.`);
     }
   }
-  if (status === 'fail' && enforce) {
-    log('Failing: confirmed performance regression or missing demo page.');
+  if (enforce && ['fail', 'inconclusive'].includes(status)) {
+    log(status === 'inconclusive'
+      ? 'Failing: performance verification is incomplete; this is not a confirmed regression.'
+      : 'Failing: confirmed performance regression or missing demo page.');
     process.exitCode = 1;
   }
 }

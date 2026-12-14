@@ -9,7 +9,7 @@ import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pageUrl } from './core.js';
+import { libsPaths, pageUrl, selectPairs, selectRuns } from './core.js';
 
 const WORKER = fileURLToPath(new URL('./engine-worker.js', import.meta.url));
 const METRIC_KEYS = { lcp: 'LCP', cls: 'CLS', tbt: 'TBT', fcp: 'FCP' };
@@ -109,19 +109,99 @@ export function runsFromResults(results, { afterOnly = false } = {}) {
   }));
 }
 
-/** The swapped files that perf-ab served during accepted runs, from each run's run.json. */
-export function servedSources(results, out) {
-  const served = new Set();
-  (results?.runs || []).forEach((run) => {
-    if (!run.dir) return;
+export function pageDiagnostics(lhr, origin) {
+  const nodes = [];
+  const visit = (value) => {
+    if (!value || typeof value !== 'object') return;
+    if (value.type === 'node') {
+      nodes.push(value);
+      return;
+    }
+    Object.values(value).forEach(visit);
+  };
+  visit(lhr.audits?.['lcp-breakdown-insight']?.details);
+  const node = nodes.find((item) => typeof item.selector === 'string' && item.selector);
+  const network = lhr.audits?.['network-requests']?.details;
+  const items = Array.isArray(network?.items) ? network.items : null;
+  const lcpTs = lhr.audits?.metrics?.details?.items?.[0]?.observedLargestContentfulPaintTs;
+  const startTs = network?.debugData?.networkStartTimeTs;
+  const cutoff = (lcpTs - startTs) / 1000;
+  const timed = items && Number.isFinite(lcpTs) && Number.isFinite(startTs) && cutoff >= 0
+    && items.every((item) => Number.isFinite(item.networkRequestTime)
+      && item.networkRequestTime >= 0);
+  const before = timed ? items.filter((item) => item.networkRequestTime <= cutoff) : null;
+  const settings = lhr.configSettings;
+  return {
+    lcpElement: node ? { selector: node.selector, path: node.path, snippet: node.snippet } : null,
+    requestsBeforeLcp: before ? before.length : null,
+    libsBeforeLcp: before ? libsPaths(before.map((item) => item.url), origin) : null,
+    libsRequested: items ? libsPaths(items.map((item) => item.url), origin) : null,
+    profile: settings ? {
+      formFactor: settings.formFactor,
+      width: settings.screenEmulation?.width,
+      height: settings.screenEmulation?.height,
+      deviceScaleFactor: settings.screenEmulation?.deviceScaleFactor,
+      cpuSlowdownMultiplier: settings.throttling?.cpuSlowdownMultiplier,
+      throttlingMethod: settings.throttlingMethod,
+    } : null,
+  };
+}
+
+/** Read after all timed loads finish, so diagnostics do not instrument the measured page. */
+export function readRunArtifacts(results, out, origin) {
+  const records = (results?.runs || []).map((run) => {
+    const record = {
+      pair: run.pair,
+      variant: run.variant,
+      sourcesServed: [],
+      lcpElement: null,
+      requestsBeforeLcp: null,
+      libsBeforeLcp: null,
+      libsRequested: null,
+      newMiloPaths: null,
+      boundaryCrossings: null,
+    };
+    if (!run.dir) {
+      record.sourceError = 'perf-tools did not record the run directory';
+      return record;
+    }
     try {
       const meta = JSON.parse(readFileSync(join(out, run.dir, 'run.json'), 'utf8'));
-      (meta.sourcesServed || []).forEach((path) => served.add(path));
-    } catch {
-      // A run without run.json counts as serving nothing.
+      if (!Array.isArray(meta.sourcesServed)
+        || meta.sourcesServed.some((path) => typeof path !== 'string')) {
+        throw new Error('run.json has no valid sourcesServed list');
+      }
+      record.sourcesServed = meta.sourcesServed;
+      record.documentGeo = meta.documentGeo?.status || null;
+    } catch (error) {
+      record.sourceError = conciseError(error.message);
+    }
+    try {
+      const lhr = JSON.parse(readFileSync(join(out, run.dir, 'report.json'), 'utf8'));
+      Object.assign(record, pageDiagnostics(lhr, origin));
+    } catch (error) {
+      record.diagnosticsError = conciseError(error.message);
+    }
+    return record;
+  });
+  records.filter((record) => record.variant === 'after').forEach((after) => {
+    const before = records.find((record) => record.pair === after.pair
+      && record.variant === 'before');
+    if (before?.libsRequested && after.libsRequested) {
+      after.newMiloPaths = after.libsRequested
+        .filter((path) => !before.libsRequested.includes(path));
+    }
+    if (before?.libsBeforeLcp && after.libsBeforeLcp && before.libsRequested) {
+      after.boundaryCrossings = after.libsBeforeLcp
+        .filter((path) => !before.libsBeforeLcp.includes(path)
+          && before.libsRequested.includes(path));
     }
   });
-  return served;
+  records.forEach((record) => {
+    delete record.libsBeforeLcp;
+    delete record.libsRequested;
+  });
+  return records;
 }
 
 export function engineWarnings(results) {
@@ -189,6 +269,7 @@ export async function measurePage({
     url: entry.url,
     runs: [],
     served: [],
+    diagnostics: [],
     warnings: [],
   };
   mkdirSync(workDir, { recursive: true });
@@ -232,13 +313,31 @@ export async function measurePage({
       lighthouseVersion: results.lighthouseVersion,
       chromeVersion: results.chromeVersion,
     };
-    result.warnings = engineWarnings(results);
-    const served = servedSources(results, out);
+    const usable = afterOnly ? selectRuns(result.runs, config).valid
+      : selectPairs(result.runs, config).valid.flatMap((pair) => [pair.a, pair.b]);
+    const keys = new Set(usable.map((run) => `${run.pair + 1}:${run.variant === 'a' ? 'before' : 'after'}`));
+    const artifacts = readRunArtifacts(results, out, new URL(entry.url).origin)
+      .filter((record) => keys.has(`${record.pair}:${record.variant}`));
+    result.diagnostics = artifacts;
+    const diagnosticWarnings = artifacts
+      .filter((record) => record.diagnosticsError || !record.lcpElement
+        || record.requestsBeforeLcp === null)
+      .map((record) => ({
+        kind: 'diagnostics-unavailable',
+        message: `${record.variant} pair ${record.pair}: ${record.diagnosticsError || 'LCP element or request timing unavailable'}`,
+      }));
+    const warnings = [...(results.warnings || []), ...diagnosticWarnings];
+    result.warnings = engineWarnings({ ...results, warnings });
+    const served = new Set(artifacts.filter((record) => record.variant === 'after')
+      .flatMap((record) => record.sourcesServed));
     result.served = (manifest.changed || []).filter((path) => served.has(path));
     if (results.status === 'failed') {
       result.error = `perf-tools could not measure the page: ${failureReason(results).slice(0, 300)}`;
-    } else if (!result.served.length) {
-      result.error = 'the changed files were not requested during the measured loads';
+    } else if (artifacts.length !== keys.size || artifacts.some((record) => record.sourceError)) {
+      const reason = artifacts.find((record) => record.sourceError)?.sourceError || 'missing accepted run';
+      result.error = `source request metadata is unavailable: ${reason}`;
+    } else if (usable.length && !result.served.length) {
+      result.error = 'the changed files were not requested during usable after loads';
     }
     return result;
   } catch (error) {
