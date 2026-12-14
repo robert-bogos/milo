@@ -3530,3 +3530,5 @@ export function loadLana(options = {}) {
 }
 
 export const reloadPage = () => window.location.reload();
+
+// Devices demo: comment only, no behavior change.
