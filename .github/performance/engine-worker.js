@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [specFile, out, toolsDir] = process.argv.slice(2);
+const [specFile, out, toolsDir, shard = '0', shards = '1'] = process.argv.slice(2);
 const lib = (name) => import(pathToFileURL(join(toolsDir, 'lib', 'pagespeed', name)).href);
 
 function fail(error) {
@@ -54,6 +54,9 @@ try {
     out,
     root: toolsDir,
     measurePair: async (options) => {
+      // The pairs of a page are split between parallel jobs; each keeps its pair numbers, so the
+      // before/after order still alternates across all pairs. Other jobs' pairs are not warnings.
+      if ((options.pair - 1) % Number(shards) !== Number(shard)) return { status: 'ok' };
       if (!warm) {
         warm = true;
         await warmUp(runJob, options);

@@ -4,7 +4,7 @@ const {
   isWithinRCP,
   isWithinPrePostRCP,
   isStageFreezeActive,
-  pulls: { addLabels, addFiles, getChecks, getReviews },
+  pulls: { addLabels, addFiles, getChecks, getReviews, hasFailingChecks },
   ZERO_IMPACT_PREFIX
 } = require('./helpers.js');
 
@@ -54,13 +54,6 @@ let body = `
 
 const isHighPrio = (labels) => labels.includes(LABELS.highPriority);
 const isZeroImpact = (labels) => labels.includes(LABELS.zeroImpact);
-
-const hasFailingChecks = (checks) =>
-  checks.some(
-    ({ conclusion, name }) =>
-      name !== 'merge-to-stage' &&
-      (conclusion === 'in_progress' || conclusion === 'failure')
-  );
 
 const commentOnPR = async (comment, prNumber) => {
   console.log(comment); // Logs for debugging the action.
