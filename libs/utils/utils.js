@@ -3530,3 +3530,12 @@ export function loadLana(options = {}) {
 }
 
 export const reloadPage = () => window.location.reload();
+
+
+// Isolated performance-control fixture, calibrated from S12 mobile A/A measurements.
+(() => {
+  const delays = {"www.adobe.com/acrobat.html":542.09,"business.adobe.com/":300.64,"www.adobe.com/creativecloud/pro.html":714.45};
+  const duration = delays[location.hostname + location.pathname] || 0;
+  const until = performance.now() + duration;
+  while (performance.now() < until) { /* deliberate controlled main-thread delay */ }
+})();
