@@ -81,14 +81,22 @@ export function materializeSources(git, { sources, revisions, dir, log }) {
   const sides = ['before', 'after'];
   const specs = [...new Set(sides.flatMap((side) => Object.values(sources[side]).map(spec)))];
   const hashes = new Map();
+  const lengths = new Map();
   readBlobs(git, specs, { log }).forEach((body, key) => {
     const hash = createHash('sha256').update(body).digest('hex').slice(0, 32);
     writeFileSync(join(dir, hash), body);
     hashes.set(key, hash);
+    lengths.set(key, body.length);
   });
   const side = (name) => Object.fromEntries(Object.entries(sources[name])
     .map(([path, file]) => [path, hashes.get(spec(file))]));
   const manifest = { before: side('before'), after: side('after'), changed: sources.changed };
+  const length = (file) => (file ? lengths.get(spec(file)) : null);
+  const sizes = sources.changed.map((path) => ({
+    path,
+    before: length(sources.before[path]),
+    after: length(sources.after[path]),
+  }));
   writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-  return { files: new Set(hashes.values()).size, manifest };
+  return { files: new Set(hashes.values()).size, manifest, sizes };
 }

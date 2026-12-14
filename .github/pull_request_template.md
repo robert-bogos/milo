@@ -10,4 +10,4 @@ Resolves: [MWPW-NUMBER](https://jira.corp.adobe.com/browse/MWPW-NUMBER)
 - Before: https://main--milo--adobecom.aem.page/?martech=off
 - After: https://<branch>--milo--adobecom.aem.page/?martech=off
 - Demo: https://www.adobe.com/<page>.html
-<!-- Demo: a production *.adobe.com page, or a published https://main--milo--adobecom.aem.live page, with real content that uses the changed code. The performance check measures up to two. -->
+<!-- Optional: Use a production *.adobe.com URL or a published https://main--milo--adobecom.aem.live URL that exercises the changed code. -->
