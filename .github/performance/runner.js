@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import lighthouse from 'lighthouse';
+import { screenEmulationMetrics, userAgents } from 'lighthouse/core/config/constants.js';
 import { getChromePath, launch } from 'chrome-launcher';
 
 const DISCOVER_WORKER = fileURLToPath(new URL('./discover-worker.js', import.meta.url));
@@ -14,6 +15,17 @@ const DISCOVERY_SETTINGS = {
   pauseAfterLoadMs: 5000,
   networkQuietThresholdMs: 2000,
   cpuQuietThresholdMs: 1000,
+};
+
+// Lighthouse's own desktop screen and user agent, as perf-tools uses for desktop measurements.
+// Pages can request different files on desktop, so each device is discovered separately.
+const DEVICE_SETTINGS = {
+  mobile: {},
+  desktop: {
+    formFactor: 'desktop',
+    screenEmulation: screenEmulationMetrics.desktop,
+    emulatedUserAgent: userAgents.desktop,
+  },
 };
 
 function chromeFlags() {
@@ -45,7 +57,7 @@ export function sampleFromLhr(lhr) {
 }
 
 // Every load gets a fresh Chrome profile, so it starts with a cold cache.
-export async function discoveryRun(url, { config }) {
+export async function discoveryRun(url, { config, device = 'mobile' }) {
   let chrome;
   try {
     chrome = await launch({ chromeFlags: chromeFlags(), logLevel: 'silent' });
@@ -56,6 +68,7 @@ export async function discoveryRun(url, { config }) {
       maxWaitForLoad: config.maxWaitForLoadMs,
       disableFullPageScreenshot: true,
       ...DISCOVERY_SETTINGS,
+      ...DEVICE_SETTINGS[device],
     });
     if (!result?.lhr) return { ok: false, error: 'Lighthouse returned no result', libs: [] };
     return sampleFromLhr(result.lhr);
@@ -73,9 +86,9 @@ export async function discoveryRun(url, { config }) {
 // Lighthouse keeps its timing marks in process-wide state, so a run that finishes clears the marks
 // of every other run in the same process ("performance mark has not been set"). Concurrent
 // discovery loads therefore each get their own process.
-export function isolatedDiscoveryRun(url, config) {
+export function isolatedDiscoveryRun(url, config, device) {
   return new Promise((resolve) => {
-    execFile(process.execPath, [DISCOVER_WORKER, url, JSON.stringify(config)], {
+    execFile(process.execPath, [DISCOVER_WORKER, url, JSON.stringify(config), device], {
       maxBuffer: 32 * 1024 * 1024,
       timeout: DISCOVERY_TIMEOUT_MS,
       // chrome-launcher closes its Chrome on SIGINT.
@@ -99,7 +112,7 @@ export async function discover(targets, { config, attempts = 2, log = () => {} }
       const target = queue.shift();
       let sample;
       for (let attempt = 0; attempt < attempts && !sample?.ok; attempt += 1) {
-        sample = await isolatedDiscoveryRun(target.url, config);
+        sample = await isolatedDiscoveryRun(target.url, config, target.device);
       }
       log(`discovered ${target.key}: ${sample.ok ? `${sample.libs.length} /libs/ requests` : sample.error}`);
       results[target.key] = sample;
