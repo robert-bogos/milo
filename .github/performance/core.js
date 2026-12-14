@@ -428,7 +428,7 @@ const HEADLINES = {
 
 function formatValue(key, value) {
   if (!Number.isFinite(value)) return 'n/a';
-  return key === 'cls' ? value.toFixed(3) : `${Math.round(value).toLocaleString('en-US')} ms`;
+  return key === 'cls' ? value.toFixed(4) : `${Math.round(value).toLocaleString('en-US')} ms`;
 }
 
 function formatDelta(key, metric) {
@@ -464,17 +464,18 @@ function pageLink(page) {
 
 function compareRows(rows, config) {
   const lines = [
-    '| Page | LCP before → after | LCP Δ | LCP p | CLS Δ | TBT Δ | Result |',
-    '|:--|--:|--:|--:|--:|--:|:--|',
+    '| Page | LCP before → after | LCP Δ | LCP p | CLS before → after | CLS Δ | TBT Δ | Result |',
+    '|:--|--:|--:|--:|--:|--:|--:|:--|',
   ];
   let tbtMissing = false;
   rows.forEach(({ page, verdict }) => {
     const m = (verdict.first?.metrics ? verdict.first : verdict).metrics || {};
     const lcp = m.lcp ? `${formatValue('lcp', m.lcp.before)} → ${formatValue('lcp', m.lcp.after)}` : 'n/a';
+    const cls = m.cls ? `${formatValue('cls', m.cls.before)} → ${formatValue('cls', m.cls.after)}` : 'n/a';
     const p = m.lcp ? formatP(m.lcp.p) : 'n/a';
     const tbt = formatDelta('tbt', m.tbt);
     tbtMissing ||= Boolean(m.lcp) && tbt === 'n/a';
-    lines.push(`| ${pageLink(page)} | ${lcp} | ${formatDelta('lcp', m.lcp)} | ${p} | ${formatDelta('cls', m.cls)} | ${tbt} | ${describeVerdict(verdict, config)} |`);
+    lines.push(`| ${pageLink(page)} | ${lcp} | ${formatDelta('lcp', m.lcp)} | ${p} | ${cls} | ${formatDelta('cls', m.cls)} | ${tbt} | ${describeVerdict(verdict, config)} |`);
   });
   if (tbtMissing) {
     lines.push('', 'ℹ️ TBT n/a: Lighthouse measures TBT up to Time to Interactive, which it could not find because the page was still busy when the load ended.');
@@ -515,6 +516,39 @@ function methodLine(plan, config) {
 
 const fileList = (paths, max = 5) => `${paths.slice(0, max).map((path) => `\`${path}\``).join(', ')}${paths.length > max ? ` and ${paths.length - max} more` : ''}`;
 
+function codeSpan(value) {
+  const text = value.replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|');
+  const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) || []).map((run) => run.length)) + 1);
+  return `${fence} ${text} ${fence}`;
+}
+
+export function renderSourceSizes(sizes = []) {
+  if (!sizes.length) return '';
+  const delta = ({ before, after }) => (after ?? 0) - (before ?? 0);
+  const bytes = (value) => (value === null ? 'absent' : `${value.toLocaleString('en-US')} B`);
+  const change = (value) => `${value < 0 ? '−' : '+'}${Math.abs(value).toLocaleString('en-US')} B`;
+  const sorted = [...sizes].sort((a, b) => Math.abs(delta(b)) - Math.abs(delta(a))
+    || a.path.localeCompare(b.path));
+  const totals = sizes.reduce((sum, item) => ({
+    before: sum.before + (item.before ?? 0),
+    after: sum.after + (item.after ?? 0),
+  }), { before: 0, after: 0 });
+  const lines = [
+    '<details><summary>Changed Milo source size (informational)</summary>', '',
+    '| Path | Before | After | Change |',
+    '|:--|--:|--:|--:|',
+    ...sorted.slice(0, 10).map((item) => `| ${codeSpan(item.path)} | ${bytes(item.before)} | ${bytes(item.after)} | ${change(delta(item))} |`),
+    `| **Total (${sizes.length} files)** | ${bytes(totals.before)} | ${bytes(totals.after)} | ${change(delta(totals))} |`,
+    '',
+    'Exact uncompressed Git source bytes for changed swappable text files only; unchanged production-drift files are excluded. These are not transfer/used bytes, page totals, pre-LCP attribution, execution coverage or a CWV verdict. No size budget is enforced.',
+  ];
+  if (sizes.length > 10) {
+    lines.push(`Showing the 10 largest absolute changes of ${sizes.length} files. Totals include all files; full sizes are in the \`perf-plan\` artifact.`);
+  }
+  lines.push('', '</details>', '');
+  return lines.join('\n');
+}
+
 function diagnosticLines(verdicts, labels) {
   const rows = [];
   const target = (records) => {
@@ -526,9 +560,7 @@ function diagnosticLines(verdicts, labels) {
     });
     if (!counts.size) return 'n/a';
     const main = [...counts.values()].sort((a, b) => b.count - a.count)[0];
-    const text = main.selector.slice(0, 120).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
-    const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) || []).map((run) => run.length)) + 1);
-    return `${fence} ${text} ${fence} (${main.count}/${records.length}${counts.size > 1 ? `; ${counts.size} targets` : ''})`;
+    return `${codeSpan(main.selector.slice(0, 120))} (${main.count}/${records.length}${counts.size > 1 ? `; ${counts.size} targets` : ''})`;
   };
   const requests = (records) => {
     const values = records.map((record) => record.requestsBeforeLcp).filter(Number.isFinite);
@@ -601,7 +633,34 @@ function noteLines(plan, verdicts, config) {
   return lines;
 }
 
-export function renderReport({ plan, verdicts = [], config, enforce = false, runUrl = '' }) {
+function renderComment({ plan, rows, status, config, runUrl }) {
+  if (!['fail', 'inconclusive'].includes(status)) return null;
+  const failed = rows.filter(({ verdict }) => verdict.status === 'fail');
+  const headline = failed.length ? '❌ Performance regression' : '⚠️ Performance check incomplete';
+  const lines = [REPORT_MARKER, `### ${headline}`, ''];
+  if (failed.length) {
+    lines.push('| Page | CWV | Before / limit | After | Change |', '|:--|:--|--:|--:|--:|');
+    failed.forEach(({ page, verdict }) => {
+      verdict.regressed.filter((key) => ['lcp', 'cls'].includes(key)).forEach((key) => {
+        const metric = verdict.metrics[key];
+        lines.push(`| ${page.label} | ${config.metrics[key].label} | ${formatValue(key, metric.before ?? metric.band)} | ${formatValue(key, metric.after ?? metric.value)} | ${formatDelta(key, metric)} |`);
+      });
+    });
+  } else {
+    lines.push(plan.policy
+      ? 'No MVP page loads the changed code. Add a `Demo:` URL to the PR description.'
+      : 'Performance verification is incomplete. See the workflow run for details.');
+  }
+  const urls = [...new Set(rows
+    .filter(({ verdict }) => (verdict.first || verdict).metrics
+      || (verdict.first || verdict).served?.length)
+    .map(({ page }) => page.url).filter(Boolean))];
+  if (urls.length) lines.push('', '**Tested URLs**', ...urls.map((url) => `- ${url}`));
+  if (runUrl) lines.push('', `[Workflow run](${runUrl})`);
+  return lines.join('\n');
+}
+
+export function renderReport({ plan, verdicts = [], config, runUrl = '' }) {
   const status = overallStatus(plan, verdicts);
   const entries = new Map((plan.entries || []).map((entry) => [entry.id, entry]));
   const rows = verdicts.map((verdict) => ({
@@ -612,7 +671,7 @@ export function renderReport({ plan, verdicts = [], config, enforce = false, run
   const headline = policyOnly ? '❌ Demo page needed' : HEADLINES[status];
   const lines = [
     REPORT_MARKER,
-    `### ${headline}${['fail', 'inconclusive'].includes(status) && !enforce ? ' (report only, not blocking)' : ''}`,
+    `### ${headline}`,
     '',
     methodLine(plan, config),
     '',
@@ -623,8 +682,16 @@ export function renderReport({ plan, verdicts = [], config, enforce = false, run
   const afterOnly = rows.filter((row) => row.page.kind === 'after-only');
   if (compare.length) lines.push(...compareRows(compare, config), '');
   if (afterOnly.length) {
-    lines.push('**New blocks** (after only, medians against the green Core Web Vitals bands)', '', ...afterOnlyRows(afterOnly, config), '');
+    lines.push('**New blocks** (after only, medians against lab reference bands)', '', ...afterOnlyRows(afterOnly, config), '');
   }
+  if (rows.length) {
+    lines.push(
+      '**Scope:** Navigation-only lab comparison. INP is not measured; CLS does not cover later scroll/interaction shifts. TBT is informational, not an INP measurement. A pass does not certify Core Web Vitals: real-user p75 LCP, INP and CLS still need field monitoring by device and region.',
+      `Lab references: LCP <= ${formatValue('lcp', config.greenBands.lcp.value)}; CLS <= ${config.greenBands.cls.value}. These are context, not a field-compliance verdict.`,
+      '',
+    );
+  }
+  if (plan.sources?.sizes?.length) lines.push(renderSourceSizes(plan.sources.sizes));
   lines.push(...noteLines(plan, verdicts, config));
   if (rows.length) {
     lines.push('', '<details><summary>Tested URLs</summary>', '');
@@ -636,5 +703,5 @@ export function renderReport({ plan, verdicts = [], config, enforce = false, run
   if (Buffer.byteLength(body, 'utf8') > COMMENT_MAX_BYTES) {
     body = `${body.slice(0, COMMENT_MAX_BYTES / 2)}\n\n…truncated; see the workflow summary.`;
   }
-  return { status, body };
+  return { status, body, comment: renderComment({ plan, rows, status, config, runUrl }) };
 }

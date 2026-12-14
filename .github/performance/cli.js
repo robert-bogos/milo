@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import {
   classifyChanges, classifyPage, confirmVerdict, evaluateResult, isRuntimePath, loadConfig,
   measurementCoverage, measurementEntries, pageUrl, parseDemoUrls, parseNameStatus, planSources,
-  renderReport, validateDemoUrl,
+  renderReport, renderSourceSizes, validateDemoUrl,
 } from './core.js';
 import { pullRequest, upsertComment } from './github.js';
 import { createGit, existingPaths, fetchProduction, materializeSources } from './sources.js';
@@ -85,13 +85,17 @@ async function buildPlan(result, event) {
   const atProduction = existingPaths(git, result.productionSha, changes.files);
   result.unreleased = changes.files
     .filter((path) => existsAtBase.has(path) && !atProduction.has(path));
-  const { files } = materializeSources(git, {
+  const { files, sizes } = materializeSources(git, {
     sources,
     revisions: { base: result.mergeBase, head: pr.head.sha },
     dir: join(outDir, 'sources'),
     log,
   });
+  result.sources.sizes = sizes;
   log(`Swapping ${swapped} files (${files} versions): ${drift.length} differ between production and the merge base.`);
+  if (env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(env.GITHUB_STEP_SUMMARY, `${renderSourceSizes(sizes)}\n`);
+  }
 
   parseDemoUrls(await currentBody(event)).forEach((value) => {
     const { url, error } = validateDemoUrl(value);
@@ -262,27 +266,34 @@ async function report() {
     const verdict = confirmVerdict(first, second && evaluateResult(second, config));
     return { ...verdict, id: entry.id, kind: entry.kind };
   });
-  const enforce = env.PERF_ENFORCE === 'true';
   const runUrl = env.GITHUB_RUN_ID
     ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : '';
-  const { status, body } = renderReport({ plan, verdicts, config, enforce, runUrl });
+  const { status, body, comment } = renderReport({ plan, verdicts, config, runUrl });
   log(body);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${body}\n`);
-  writeJson(join(outDir, 'report.json'), { status, enforce, coverage: measurementCoverage(plan, verdicts), verdicts });
+  writeJson(join(outDir, 'report.json'), { status, comment, coverage: measurementCoverage(plan, verdicts), verdicts });
   if (token) {
     try {
-      await upsertComment({
+      const current = await pullRequest({
         repository: plan.repository,
         number: plan.pullRequest,
-        body,
         token,
-        create: plan.changed?.length > 0 || plan.status === 'error',
       });
+      if (current.head.sha === plan.headSha) {
+        await upsertComment({
+          repository: plan.repository,
+          number: plan.pullRequest,
+          body: comment,
+          token,
+        });
+      } else {
+        log('Not updating PR feedback: the report is for an older commit.');
+      }
     } catch (error) {
       log(`Could not comment on the pull request (${error.message}); the report is in the job summary.`);
     }
   }
-  if (enforce && ['fail', 'inconclusive'].includes(status)) {
+  if (['fail', 'inconclusive'].includes(status)) {
     log(status === 'inconclusive'
       ? 'Failing: performance verification is incomplete; this is not a confirmed regression.'
       : 'Failing: confirmed performance regression or missing demo page.');

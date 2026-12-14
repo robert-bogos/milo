@@ -5,7 +5,7 @@ name: Performance check
 # See .github/performance/README.md.
 on:
   pull_request:
-    branches: [stage]
+    branches: [perf-quiet-lab]
     types: [opened, reopened, synchronize, ready_for_review, edited]
 
 permissions:
@@ -27,7 +27,7 @@ env:
 
 jobs:
   plan:
-    name: Find affected pages
+    name: Performance check / Find affected pages
     if: >-
       vars.PERF_CHECKS == 'on' && !github.event.pull_request.draft
       && (github.event.action != 'edited' || github.event.changes.body || github.event.changes.base)
@@ -107,7 +107,7 @@ jobs:
           if-no-files-found: error
 
   measure:
-    name: Measure ${{ matrix.label }}
+    name: Performance check / Measure ${{ matrix.label }}
     needs: plan
     if: needs.plan.outputs.measure == 'true'
     runs-on: ${{ vars.PERF_RUNNER || 'gh-hosted' }}
@@ -200,7 +200,7 @@ jobs:
           if-no-files-found: ignore
 
   triage:
-    name: Pick pages to re-measure
+    name: Performance check / Pick pages to re-measure
     needs: [plan, measure]
     if: ${{ !cancelled() && needs.plan.outputs.measure == 'true' }}
     runs-on: ${{ vars.PERF_RUNNER || 'gh-hosted' }}
@@ -245,7 +245,7 @@ jobs:
         run: node cli.js triage
 
   confirm:
-    name: Re-measure ${{ matrix.label }}
+    name: Performance check / Re-measure ${{ matrix.label }}
     needs: [plan, triage]
     if: ${{ !cancelled() && needs.triage.result == 'success' && needs.triage.outputs.confirm == 'true' }}
     runs-on: ${{ vars.PERF_RUNNER || 'gh-hosted' }}
@@ -338,7 +338,7 @@ jobs:
           if-no-files-found: ignore
 
   report:
-    name: Report
+    name: Performance check / Report
     needs: [plan, measure, triage, confirm]
     # Superseded runs are cancelled and must not overwrite the newer report.
     if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
@@ -382,7 +382,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PERF_PLAN: ${{ runner.temp }}/plan/plan.json
           PERF_RESULTS_DIR: ${{ runner.temp }}/results
-          PERF_ENFORCE: ${{ vars.PERF_ENFORCE }}
         run: node cli.js report
 
       - name: Upload the report

@@ -173,23 +173,44 @@ const addFiles = ({ pr, github, owner, repo }) =>
       return pr;
     });
 
-const getChecks = ({ pr, github, owner, repo }) =>
-  github.rest.checks
-    .listForRef({ owner, repo, ref: pr.head.sha })
-    .then(({ data }) => {
-      const checksByName = data.check_runs.reduce((map, check) => {
-        if (
-          !map.has(check.name) ||
-          new Date(map.get(check.name).completed_at) <
-            new Date(check.completed_at)
-        ) {
-          map.set(check.name, check);
-        }
-        return map;
-      }, new Map());
-      pr.checks = Array.from(checksByName.values());
-      return pr;
+const getChecks = async ({ pr, github, owner, repo }) => {
+  const checks = [];
+  let page = 1;
+  let pageChecks;
+  do {
+    const { data } = await github.rest.checks.listForRef({
+      owner, repo, ref: pr.head.sha, per_page: 100, page,
     });
+    pageChecks = data.check_runs;
+    checks.push(...pageChecks);
+    page += 1;
+  } while (pageChecks.length === 100);
+  const checksByName = checks.reduce((map, check) => {
+    if (
+      !map.has(check.name) ||
+      new Date(map.get(check.name).completed_at) <
+        new Date(check.completed_at)
+    ) {
+      map.set(check.name, check);
+    }
+    return map;
+  }, new Map());
+  pr.checks = Array.from(checksByName.values());
+  return pr;
+};
+
+const IGNORE_PERFORMANCE_CHECKS = true;
+
+const hasFailingChecks = (checks) =>
+  checks.some(({ conclusion, name, app }) => {
+    if (IGNORE_PERFORMANCE_CHECKS && app?.slug === 'github-actions'
+      && name.startsWith('Performance check / ')) {
+      console.log(`Ignoring report-only performance check: ${name} (${conclusion || 'unfinished'})`);
+      return false;
+    }
+    return name !== 'merge-to-stage'
+      && (conclusion === 'in_progress' || conclusion === 'failure');
+  });
 
 const getReviews = ({ pr, github, owner, repo }) =>
   github.rest.pulls
@@ -234,7 +255,7 @@ module.exports = {
   matchesPattern,
   getLocalConfigs,
   slackNotification,
-  pulls: { addLabels, addFiles, getChecks, getReviews },
+  pulls: { addLabels, addFiles, getChecks, getReviews, hasFailingChecks },
   isShortRCP,
   isWithinRCP,
   isWithinPrePostRCP,

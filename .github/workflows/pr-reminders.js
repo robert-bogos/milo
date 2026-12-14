@@ -1,5 +1,5 @@
 // Run from the root of the project for local testing: node --env-file=.env .github/workflows/pr-reminders.js
-const { getLocalConfigs } = require('./helpers.js');
+const { getLocalConfigs, pulls: { getChecks, hasFailingChecks } } = require('./helpers.js');
 
 const main = async ({ github, context }) => {
   const comment = async ({ pr, message, comments }) => {
@@ -22,30 +22,6 @@ const main = async ({ github, context }) => {
           })
           .then(() => console.log(`PR #${pr.number} Commented: ${message}`))
           .catch(console.error);
-  };
-
-  const getLatestChecks = async ({ pr }) => {
-    const { data: checks } = await github.rest.checks
-      .listForRef({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        ref: pr.head.sha,
-      })
-      .catch((error) => {
-        console.error(error);
-        return { data: { check_runs: [] } };
-      });
-    const checksByName = checks.check_runs.reduce((map, check) => {
-      if (
-        !map.has(check.name) ||
-        new Date(map.get(check.name).completed_at) <
-          new Date(check.completed_at)
-      ) {
-        map.set(check.name, check);
-      }
-      return map;
-    }, new Map());
-    return Array.from(checksByName.values());
   };
 
   try {
@@ -80,8 +56,10 @@ const main = async ({ github, context }) => {
         issue_number: pr.number,
       });
 
-      const latestChecks = await getLatestChecks({ github, context, pr });
-      if (latestChecks.some((check) => check.conclusion === 'failure')) {
+      const { checks: latestChecks } = await getChecks({
+        pr, github, owner: context.repo.owner, repo: context.repo.repo,
+      });
+      if (hasFailingChecks(latestChecks)) {
         comment({
           pr,
           comments,
