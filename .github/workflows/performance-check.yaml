@@ -5,7 +5,7 @@ name: Performance check
 # See .github/performance/README.md.
 on:
   pull_request:
-    branches: [stage]
+    branches: [perf-s12-mobile-lab]
     types: [opened, reopened, synchronize, ready_for_review, edited]
 
 permissions:
