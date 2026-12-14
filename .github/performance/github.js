@@ -23,7 +23,7 @@ async function request(path, { token, method = 'GET', body, fetchImpl = fetch })
   return response.status === 204 ? null : response.json();
 }
 
-// Updates this check's own comment, or creates one when `create` is true.
+// An empty body removes this check's own stale comment without posting a success message.
 export async function upsertComment({
   repository, number, body, token, create = true, fetchImpl,
 }) {
@@ -32,11 +32,11 @@ export async function upsertComment({
     const own = comments.find((comment) => comment.user?.login === BOT_LOGIN
       && comment.body?.includes(REPORT_MARKER));
     if (own) {
-      return request(`/repos/${repository}/issues/comments/${own.id}`, { token, method: 'PATCH', body: { body }, fetchImpl });
+      return request(`/repos/${repository}/issues/comments/${own.id}`, { token, method: body ? 'PATCH' : 'DELETE', body: body ? { body } : undefined, fetchImpl });
     }
     if (comments.length < 100) break;
   }
-  if (!create) return null;
+  if (!create || !body) return null;
   return request(`/repos/${repository}/issues/${number}/comments`, { token, method: 'POST', body: { body }, fetchImpl });
 }
 
