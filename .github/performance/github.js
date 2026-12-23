@@ -220,7 +220,8 @@ export async function startPerformanceCheck({
     started_at: new Date().toISOString(),
     output: { title: 'Performance measurement requested', summary: 'Preparing the affected-page comparison.' },
   };
-  const check = previous
+  // GitHub retains a completed run's conclusion when it is marked in progress again.
+  const check = previous && previous.status !== 'completed'
     ? await updateCheck({ repository, checkId: previous.id, body, ...options })
     : await request(`/repos/${repository}/check-runs`, { ...options, method: 'POST', body: { ...body, head_sha: headSha } });
   const current = { repository, checkId: check.id, ...options };
@@ -357,8 +358,8 @@ export async function finishPerformanceCheck(parameters) {
   const {
     repository, number, headSha, checkId, requestId, runUrl: url,
   } = context;
-  const check = await request(`/repos/${repository}/check-runs/${positiveId(checkId)}`, options);
-  if (checkOwner(check, number)?.requestId !== requestId
+  const check = await latestCheck({ ...options, repository, number, headSha });
+  if (String(check?.id) !== String(checkId) || checkOwner(check, number)?.requestId !== requestId
     || measurementRunId(repository, check, number) !== context.runId) {
     log('Not publishing an obsolete performance request.');
     return;
