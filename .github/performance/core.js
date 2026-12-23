@@ -1,12 +1,7 @@
-import { readFileSync } from 'node:fs';
 import { hodgesLehmann, median, wilcoxonGreater } from './stats.js';
 
 export const REPORT_MARKER = '<!-- milo-performance-report -->';
 export const COMMENT_MAX_BYTES = 60000;
-
-export function loadConfig(file = new URL('./config.json', import.meta.url)) {
-  return JSON.parse(readFileSync(file, 'utf8'));
-}
 
 const MILO_HOST = 'main--milo--adobecom.aem.live';
 
@@ -45,7 +40,7 @@ export function validateDemoUrl(value) {
   if (host !== MILO_HOST && !/^[a-z0-9-]+(\.[a-z0-9-]+)*\.adobe\.com$/.test(host)) {
     return { error: `use a production *.adobe.com page or a https://${MILO_HOST} page` };
   }
-  ['milolibs', 'martech'].forEach((param) => url.searchParams.delete(param));
+  ['milolibs', 'martech', 'marketingtech'].forEach((param) => url.searchParams.delete(param));
   url.hash = '';
   return { url: url.toString() };
 }
@@ -53,15 +48,19 @@ export function validateDemoUrl(value) {
 export function pageUrl(url, { martechOff = true } = {}) {
   const page = new URL(url);
   if (martechOff) page.searchParams.set('martech', 'off');
+  else ['martech', 'marketingtech'].forEach((param) => page.searchParams.delete(param));
   return page.toString();
 }
 
 export function isRuntimePath(path = '') {
   return path.startsWith('libs/')
-    && !/\.(md|txt)$/i.test(path)
-    && !/(^|\/)\./.test(path)
+    && !/\.md$/i.test(path)
     && !/(^|\/)(test|tests|__tests__)\//i.test(path)
     && !/\.(test|spec)\.[cm]?js$/i.test(path);
+}
+
+export function needsMartech(paths) {
+  return paths.some((path) => /^\/?libs\/(?:martech\/|mep\/|features\/(?:mep|personalization)\/|(?:c2\/)?blocks\/martech-metadata\/)/.test(path));
 }
 
 // Parses `git diff --name-status -M` output.
@@ -171,9 +170,23 @@ export function classifyPage({ discovery, origin, changedPaths, unsupported = []
   return { status: 'measure', hits };
 }
 
-export function measurementEntries(pages, newBlocks = []) {
+export function measurementEntries(pages, newBlocks = [], maxPages = Infinity) {
   const blocks = newBlocks.map((name) => name.toLowerCase());
-  return pages.filter((page) => page.status === 'measure').map((page) => {
+  const affected = pages.filter((page) => page.status === 'measure');
+  // Keep the affected devices of a page together. Demos take priority over the catalog order.
+  const prioritized = [
+    ...affected.filter((page) => page.kind === 'demo'),
+    ...affected.filter((page) => page.kind !== 'demo'),
+  ];
+  const urls = new Set(prioritized.map((page) => page.url));
+  const selected = new Set([...urls].slice(0, maxPages));
+  const used = new Set();
+  return prioritized.filter(({ url, device }) => {
+    const key = `${url}\n${device}`;
+    if (!selected.has(url) || used.has(key)) return false;
+    used.add(key);
+    return true;
+  }).map((page) => {
     const afterOnly = page.kind === 'demo' && page.hits.some((path) => blocks
       .some((name) => path.startsWith(`/libs/blocks/${name}/`) || path.startsWith(`/libs/c2/blocks/${name}/`)));
     return {
@@ -183,8 +196,53 @@ export function measurementEntries(pages, newBlocks = []) {
       gate: true,
       round: 1,
       url: page.url,
+      device: page.device,
     };
   });
+}
+
+// The pairs of a page are split between parallel jobs (pair n runs in job (n - 1) % jobs).
+export function measurementJobs(entries, jobs = 1) {
+  return entries.flatMap((entry) => Array.from({ length: jobs }, (_, shard) => ({ ...entry, shard, shards: jobs, part: `${shard + 1}/${jobs}` })));
+}
+
+// Combines the parallel jobs of one page. The pairs of a job that failed or uploaded nothing
+// count as failed pairs, so the page can still be evaluated when enough pairs remain.
+export function combineJobs(entry, parts, config) {
+  if (!parts?.length) return undefined;
+  const shards = parts[0].shards || 1;
+  const result = {
+    id: entry.id,
+    round: parts[0].round,
+    kind: entry.kind,
+    gate: entry.gate,
+    url: entry.url,
+    runs: [],
+    served: [],
+    diagnostics: [],
+    warnings: [],
+  };
+  const errors = [];
+  for (let shard = 0; shard < shards; shard += 1) {
+    const part = parts.find((item) => (item.shard || 0) === shard);
+    if (part && !part.error) {
+      result.runs.push(...(part.runs || []));
+      result.served = [...new Set([...result.served, ...(part.served || [])])];
+      result.diagnostics.push(...(part.diagnostics || []));
+      (part.warnings || [])
+        .filter((warning) => !result.warnings.some((item) => item.kind === warning.kind))
+        .forEach((warning) => result.warnings.push(warning));
+    } else {
+      const error = part?.error || 'no measurement was uploaded';
+      errors.push(error);
+      const variants = entry.kind === 'after-only' ? ['b'] : ['a', 'b'];
+      for (let pair = shard; pair < config.pairs; pair += shards) {
+        variants.forEach((variant) => result.runs.push({ variant, pair, shard, ok: false, error }));
+      }
+    }
+  }
+  if (errors.length === shards) result.error = [...new Set(errors)].join('; ');
+  return result;
 }
 
 function benchmarkFloor(indexes, { benchmarkIndexRatio = 0, minBenchmarkIndex = 0 }) {
@@ -194,8 +252,19 @@ function benchmarkFloor(indexes, { benchmarkIndexRatio = 0, minBenchmarkIndex = 
   return { reference, floor: Math.max(minBenchmarkIndex || 0, relative) };
 }
 
-function isSlow(run, floor) {
-  return Number.isFinite(run.benchmarkIndex) && run.benchmarkIndex < floor;
+// Runners differ in speed, so each job's loads are compared with that job's own median.
+function jobFloors(runs, config) {
+  const indexes = new Map();
+  runs.forEach((run) => {
+    const shard = run.shard || 0;
+    indexes.set(shard, [...(indexes.get(shard) || []), run.benchmarkIndex]);
+  });
+  return new Map([...indexes]
+    .map(([shard, values]) => [shard, benchmarkFloor(values, config).floor]));
+}
+
+function isSlow(run, floors) {
+  return Number.isFinite(run.benchmarkIndex) && run.benchmarkIndex < floors.get(run.shard || 0);
 }
 
 // The most frequent reason among failed pairs or runs, appended to an inconclusive reason.
@@ -217,24 +286,25 @@ export function selectPairs(runs, config = {}) {
     if (pair.a?.ok && pair.b?.ok) complete.push({ index, a: pair.a, b: pair.b });
     else incomplete.push({ index, reason: pair.a?.error || pair.b?.error || 'missing run' });
   });
-  const { reference, floor } = benchmarkFloor(
+  const { reference } = benchmarkFloor(
     complete.flatMap((pair) => [pair.a.benchmarkIndex, pair.b.benchmarkIndex]),
     config,
   );
-  const valid = complete.filter((pair) => !isSlow(pair.a, floor) && !isSlow(pair.b, floor));
+  const floors = jobFloors(complete.flatMap((pair) => [pair.a, pair.b]), config);
+  const valid = complete.filter((pair) => !isSlow(pair.a, floors) && !isSlow(pair.b, floors));
   const slow = complete.filter((pair) => !valid.includes(pair));
-  return { valid, slow, incomplete, reference, floor };
+  return { valid, slow, incomplete, reference };
 }
 
 export function selectRuns(runs, config = {}) {
   const complete = runs.filter((run) => run.ok);
-  const { reference, floor } = benchmarkFloor(complete.map((run) => run.benchmarkIndex), config);
+  const { reference } = benchmarkFloor(complete.map((run) => run.benchmarkIndex), config);
+  const floors = jobFloors(complete, config);
   return {
-    valid: complete.filter((run) => !isSlow(run, floor)),
-    slow: complete.filter((run) => isSlow(run, floor)),
+    valid: complete.filter((run) => !isSlow(run, floors)),
+    slow: complete.filter((run) => isSlow(run, floors)),
     incomplete: runs.filter((run) => !run.ok),
     reference,
-    floor,
   };
 }
 
@@ -377,15 +447,15 @@ export function confirmVerdict(first, second) {
   if (second.status === 'inconclusive') {
     return { ...second, status: 'inconclusive', reason: `confirmation run: ${second.reason}`, first, second };
   }
-  const unverified = [
-    ...first.regressed.filter((key) => second.metrics?.[key]?.complete === false),
-    ...second.regressed.filter((key) => first.metrics?.[key]?.complete === false),
-  ];
-  if (unverified.length) {
+  const missingMetrics = ({ metrics }) => Object.entries(metrics || {})
+    .filter(([, metric]) => metric.gate && !metric.complete)
+    .map(([key]) => key);
+  const incomplete = [...new Set([first, second].flatMap(missingMetrics))];
+  if (incomplete.length) {
     return {
       ...second,
       status: 'inconclusive',
-      reason: `${unverified.join(', ').toUpperCase()} could not be compared in both rounds`,
+      reason: `${incomplete.join(', ').toUpperCase()} could not be compared in both rounds`,
       first,
       second,
     };
@@ -409,8 +479,8 @@ export function measurementCoverage(plan, verdicts) {
 
 export function overallStatus(plan, verdicts) {
   if (plan.status === 'error') return 'inconclusive';
-  if (plan.policy) return 'fail';
   if (verdicts.some((verdict) => verdict.status === 'fail')) return 'fail';
+  if (plan.policy) return 'demo-needed';
   const { uncovered, unmeasurable } = measurementCoverage(plan, verdicts);
   if (verdicts.some((verdict) => verdict.status === 'inconclusive')
     || plan.pages?.some((page) => page.status === 'error')
@@ -421,14 +491,15 @@ export function overallStatus(plan, verdicts) {
 
 const HEADLINES = {
   fail: '❌ Performance regression confirmed',
-  pass: '✅ No performance regression detected',
+  pass: '✅ No performance regression detected on measured pages',
+  'demo-needed': '⚠️ Demo URL needed for performance checks',
   inconclusive: '⚠️ Performance check inconclusive',
   skipped: '⏭️ Performance check skipped',
 };
 
 function formatValue(key, value) {
   if (!Number.isFinite(value)) return 'n/a';
-  return key === 'cls' ? value.toFixed(3) : `${Math.round(value).toLocaleString('en-US')} ms`;
+  return key === 'cls' ? value.toFixed(4) : `${Math.round(value).toLocaleString('en-US')} ms`;
 }
 
 function formatDelta(key, metric) {
@@ -464,17 +535,18 @@ function pageLink(page) {
 
 function compareRows(rows, config) {
   const lines = [
-    '| Page | LCP before → after | LCP Δ | LCP p | CLS Δ | TBT Δ | Result |',
-    '|:--|--:|--:|--:|--:|--:|:--|',
+    '| Page | LCP before → after | LCP Δ | LCP p | CLS before → after | CLS Δ | TBT Δ | Result |',
+    '|:--|--:|--:|--:|--:|--:|--:|:--|',
   ];
   let tbtMissing = false;
   rows.forEach(({ page, verdict }) => {
     const m = (verdict.first?.metrics ? verdict.first : verdict).metrics || {};
     const lcp = m.lcp ? `${formatValue('lcp', m.lcp.before)} → ${formatValue('lcp', m.lcp.after)}` : 'n/a';
+    const cls = m.cls ? `${formatValue('cls', m.cls.before)} → ${formatValue('cls', m.cls.after)}` : 'n/a';
     const p = m.lcp ? formatP(m.lcp.p) : 'n/a';
     const tbt = formatDelta('tbt', m.tbt);
     tbtMissing ||= Boolean(m.lcp) && tbt === 'n/a';
-    lines.push(`| ${pageLink(page)} | ${lcp} | ${formatDelta('lcp', m.lcp)} | ${p} | ${formatDelta('cls', m.cls)} | ${tbt} | ${describeVerdict(verdict, config)} |`);
+    lines.push(`| ${pageLink(page)} | ${lcp} | ${formatDelta('lcp', m.lcp)} | ${p} | ${cls} | ${formatDelta('cls', m.cls)} | ${tbt} | ${describeVerdict(verdict, config)} |`);
   });
   if (tbtMissing) {
     lines.push('', 'ℹ️ TBT n/a: Lighthouse measures TBT up to Time to Interactive, which it could not find because the page was still busy when the load ended.');
@@ -502,8 +574,8 @@ function afterOnlyRows(rows, config) {
 function methodLine(plan, config) {
   const { lcp, cls } = config.metrics;
   const sha = (value) => String(value || '').slice(0, 7) || 'n/a';
-  return `<sub>[perf-tools](https://github.com/adobecom/perf-tools) on the live pages, ${config.device}, `
-    + `${config.pairs} interleaved before/after pairs per page. Before: merge base \`${sha(plan.mergeBase)}\` · `
+  return `<sub>[perf-tools](https://github.com/adobecom/perf-tools) on the live pages, ${config.devices.join(' and ')}, `
+    + `${config.pairs} interleaved before/after pairs per page and device, split between ${config.jobsPerPage} parallel jobs. Before: merge base \`${sha(plan.mergeBase)}\` · `
     + `After: \`${sha(plan.headSha)}\` (Milo files that differ from production are swapped in on both sides). `
     + `A page fails when ${lcp.label} is more than ${Math.round(lcp.relative * 100)}% slower `
     + `(or CLS rises by more than ${cls.absolute}) and a one-sided Wilcoxon signed-rank test gives p < ${config.alpha}, `
@@ -514,6 +586,39 @@ function methodLine(plan, config) {
 }
 
 const fileList = (paths, max = 5) => `${paths.slice(0, max).map((path) => `\`${path}\``).join(', ')}${paths.length > max ? ` and ${paths.length - max} more` : ''}`;
+
+function codeSpan(value) {
+  const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '|': '&#124;', '\\': '&#92;' };
+  const text = value.replace(/[\r\n]/g, ' ').replace(/[&<>|\\]/g, (char) => entities[char]);
+  return `<code>${text}</code>`;
+}
+
+export function renderSourceSizes(sizes = []) {
+  if (!sizes.length) return '';
+  const delta = ({ before, after }) => (after ?? 0) - (before ?? 0);
+  const bytes = (value) => (value === null ? 'absent' : `${value.toLocaleString('en-US')} B`);
+  const change = (value) => `${value < 0 ? '−' : '+'}${Math.abs(value).toLocaleString('en-US')} B`;
+  const sorted = [...sizes].sort((a, b) => Math.abs(delta(b)) - Math.abs(delta(a))
+    || a.path.localeCompare(b.path));
+  const totals = sizes.reduce((sum, item) => ({
+    before: sum.before + (item.before ?? 0),
+    after: sum.after + (item.after ?? 0),
+  }), { before: 0, after: 0 });
+  const lines = [
+    '<details><summary>Changed Milo source size (informational)</summary>', '',
+    '| Path | Before | After | Change |',
+    '|:--|--:|--:|--:|',
+    ...sorted.slice(0, 10).map((item) => `| ${codeSpan(item.path)} | ${bytes(item.before)} | ${bytes(item.after)} | ${change(delta(item))} |`),
+    `| **Total (${sizes.length} files)** | ${bytes(totals.before)} | ${bytes(totals.after)} | ${change(delta(totals))} |`,
+    '',
+    'Exact uncompressed Git source bytes for changed swappable text files only; unchanged production-drift files are excluded. These are not transfer/used bytes, page totals, pre-LCP attribution, execution coverage or a CWV verdict. No size budget is enforced.',
+  ];
+  if (sizes.length > 10) {
+    lines.push(`Showing the 10 largest absolute changes of ${sizes.length} files. Totals include all files; full sizes are in the \`perf-plan\` artifact.`);
+  }
+  lines.push('', '</details>', '');
+  return lines.join('\n');
+}
 
 function diagnosticLines(verdicts, labels) {
   const rows = [];
@@ -526,9 +631,7 @@ function diagnosticLines(verdicts, labels) {
     });
     if (!counts.size) return 'n/a';
     const main = [...counts.values()].sort((a, b) => b.count - a.count)[0];
-    const text = main.selector.slice(0, 120).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
-    const fence = '`'.repeat(Math.max(0, ...(text.match(/`+/g) || []).map((run) => run.length)) + 1);
-    return `${fence} ${text} ${fence} (${main.count}/${records.length}${counts.size > 1 ? `; ${counts.size} targets` : ''})`;
+    return `${codeSpan(main.selector.slice(0, 120))} (${main.count}/${records.length}${counts.size > 1 ? `; ${counts.size} targets` : ''})`;
   };
   const requests = (records) => {
     const values = records.map((record) => record.requestsBeforeLcp).filter(Number.isFinite);
@@ -601,30 +704,60 @@ function noteLines(plan, verdicts, config) {
   return lines;
 }
 
-export function renderReport({ plan, verdicts = [], config, enforce = false, runUrl = '' }) {
+function renderComment({ rows, status, config, runUrl }) {
+  if (status === 'demo-needed') {
+    return `${REPORT_MARKER}\n### ⚠️ Demo URL needed for performance checks\n\nPerformance could not be checked, please provide a live page url that is using the code you're about to change. Add \`Demo: <page URL>\` to the PR description.`;
+  }
+  if (status !== 'fail') return null;
+  const lines = [
+    REPORT_MARKER, '### ❌ Performance regression', '',
+    '| Page | CWV | Before / limit | After | Change |', '|:--|:--|--:|--:|--:|',
+  ];
+  rows.filter(({ verdict }) => verdict.status === 'fail').forEach(({ page, verdict }) => {
+    verdict.regressed.filter((key) => ['lcp', 'cls'].includes(key)).forEach((key) => {
+      const metric = verdict.metrics[key];
+      lines.push(`| ${page.label} | ${config.metrics[key].label} | ${formatValue(key, metric.before ?? metric.band)} | ${formatValue(key, metric.after ?? metric.value)} | ${formatDelta(key, metric)} |`);
+    });
+  });
+  const urls = [...new Set(rows
+    .filter(({ verdict }) => (verdict.first || verdict).metrics
+      || (verdict.first || verdict).served?.length)
+    .map(({ page }) => page.url).filter(Boolean))];
+  if (urls.length) lines.push('', '**Tested URLs**', ...urls.map((url) => `- ${url}`));
+  if (runUrl) lines.push('', `[Workflow run](${runUrl})`);
+  return lines.join('\n');
+}
+
+export function renderReport({ plan, verdicts = [], config, runUrl = '' }) {
   const status = overallStatus(plan, verdicts);
   const entries = new Map((plan.entries || []).map((entry) => [entry.id, entry]));
   const rows = verdicts.map((verdict) => ({
     verdict,
     page: entries.get(verdict.id) || { label: verdict.id },
   }));
-  const policyOnly = plan.policy && !verdicts.some((verdict) => verdict.status === 'fail');
-  const headline = policyOnly ? '❌ Demo page needed' : HEADLINES[status];
   const lines = [
     REPORT_MARKER,
-    `### ${headline}${['fail', 'inconclusive'].includes(status) && !enforce ? ' (report only, not blocking)' : ''}`,
+    `### ${HEADLINES[status]}`,
     '',
     methodLine(plan, config),
     '',
   ];
   if (plan.reason) lines.push(`${plan.status === 'error' ? '⚠️ ' : ''}${plan.reason}`, '');
-  if (plan.policy) lines.push(`❌ ${plan.policy}`, '');
+  if (plan.policy) lines.push(`⚠️ ${plan.policy}`, '');
   const compare = rows.filter((row) => row.page.kind !== 'after-only');
   const afterOnly = rows.filter((row) => row.page.kind === 'after-only');
   if (compare.length) lines.push(...compareRows(compare, config), '');
   if (afterOnly.length) {
-    lines.push('**New blocks** (after only, medians against the green Core Web Vitals bands)', '', ...afterOnlyRows(afterOnly, config), '');
+    lines.push('**New blocks** (after only, medians against lab reference bands)', '', ...afterOnlyRows(afterOnly, config), '');
   }
+  if (rows.length) {
+    lines.push(
+      '**Scope:** Navigation-only lab comparison. INP is not measured; CLS does not cover later scroll/interaction shifts. TBT is informational, not an INP measurement. A pass does not certify Core Web Vitals: real-user p75 LCP, INP and CLS still need field monitoring by device and region.',
+      `Lab references: LCP <= ${formatValue('lcp', config.greenBands.lcp.value)}; CLS <= ${config.greenBands.cls.value}. These are context, not a field-compliance verdict.`,
+      '',
+    );
+  }
+  if (plan.sources?.sizes?.length) lines.push(renderSourceSizes(plan.sources.sizes));
   lines.push(...noteLines(plan, verdicts, config));
   if (rows.length) {
     lines.push('', '<details><summary>Tested URLs</summary>', '');
@@ -636,5 +769,5 @@ export function renderReport({ plan, verdicts = [], config, enforce = false, run
   if (Buffer.byteLength(body, 'utf8') > COMMENT_MAX_BYTES) {
     body = `${body.slice(0, COMMENT_MAX_BYTES / 2)}\n\n…truncated; see the workflow summary.`;
   }
-  return { status, body };
+  return { status, body, comment: renderComment({ rows, status, config, runUrl }) };
 }

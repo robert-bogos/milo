@@ -9,7 +9,7 @@ import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { libsPaths, pageUrl, selectPairs, selectRuns } from './core.js';
+import { libsPaths, selectPairs, selectRuns } from './core.js';
 
 const WORKER = fileURLToPath(new URL('./engine-worker.js', import.meta.url));
 const METRIC_KEYS = { lcp: 'LCP', cls: 'CLS', tbt: 'TBT', fcp: 'FCP' };
@@ -29,9 +29,11 @@ export function conciseError(error) {
     .slice(0, 200);
 }
 
+export const inShard = (index, { shard = 0, shards = 1 } = {}) => (index - 1) % shards === shard;
+
 /** Why perf-tools measured nothing: each distinct pair error once, most frequent first. */
-export function failureReason(results) {
-  const pairs = results?.pairs || [];
+export function failureReason(results, job) {
+  const pairs = (results?.pairs || []).filter((pair) => inShard(pair.index, job));
   const counts = new Map();
   pairs.filter((pair) => pair.error).forEach((pair) => {
     const message = conciseError(pair.error);
@@ -94,13 +96,15 @@ function metricsFrom(values) {
 }
 
 // perf-ab pairs (1-based, "before"/"after") become runs of variants a/b, as evaluateResult expects.
-export function runsFromResults(results, { afterOnly = false } = {}) {
+export function runsFromResults(results, { afterOnly = false, shard = 0, shards = 1 } = {}) {
   const sides = afterOnly ? [['b', 'after']] : [['a', 'before'], ['b', 'after']];
-  return (results?.pairs || []).flatMap((pair) => sides.map(([variant, name]) => {
+  const pairs = (results?.pairs || []).filter((pair) => inShard(pair.index, { shard, shards }));
+  return pairs.flatMap((pair) => sides.map(([variant, name]) => {
     const ok = Boolean(pair[name] && !pair.error);
     return {
       variant,
       pair: pair.index - 1,
+      shard,
       ok,
       error: ok ? undefined : conciseError(pair.error || `no ${name} metrics`),
       metrics: ok ? metricsFrom(pair[name]) : undefined,
@@ -221,9 +225,12 @@ function trustBundle(dir, certFile) {
   return bundle;
 }
 
-export function runWorker({ specFile, out, toolsDir, caFile, timeoutMs }) {
+export function runWorker({
+  specFile, out, toolsDir, caFile, timeoutMs, shard = 0, shards = 1,
+}) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [WORKER, specFile, out, toolsDir], {
+    const args = [WORKER, specFile, out, toolsDir, String(shard), String(shards)];
+    const child = spawn(process.execPath, args, {
       cwd: toolsDir,
       env: { ...process.env, NODE_EXTRA_CA_CERTS: caFile },
       stdio: ['ignore', 'inherit', 'pipe'],
@@ -261,9 +268,12 @@ export async function measurePage({
   entry, manifest, files, config, toolsDir, workDir, log = () => {},
 }) {
   const afterOnly = entry.kind === 'after-only';
+  const job = { shard: entry.shard || 0, shards: entry.shards || 1 };
   const result = {
     id: entry.id,
     round: entry.round,
+    shard: job.shard,
+    shards: job.shards,
     kind: entry.kind,
     gate: entry.gate,
     url: entry.url,
@@ -279,23 +289,26 @@ export async function measurePage({
     const { key, cert, certFile } = createCertificate(certDir);
     server = await startSourceServer({ files, key, cert });
     const spec = buildSpec({
-      url: pageUrl(entry.url, config),
+      url: entry.url,
       manifest,
       origin: server.origin,
       afterOnly,
       runs: config.pairs,
-      device: config.device,
+      device: entry.device,
     });
     const specFile = join(workDir, 'spec.json');
     writeFileSync(specFile, `${JSON.stringify(spec, null, 2)}\n`);
     const out = join(workDir, 'perf-ab');
-    log(`${entry.id}: measuring ${spec.variants.after.url} with perf-tools (${config.pairs} ${afterOnly ? 'runs' : 'pairs'})`);
+    const count = Array.from({ length: config.pairs }, (_, i) => i + 1)
+      .filter((index) => inShard(index, job)).length;
+    log(`${entry.id}: measuring ${spec.variants.after.url} on ${entry.device} with perf-tools (${count} of ${config.pairs} ${afterOnly ? 'runs' : 'pairs'})`);
     const exit = await runWorker({
       specFile,
       out,
       toolsDir,
       caFile: trustBundle(certDir, certFile),
       timeoutMs: config.engineTimeoutMinutes * 60000,
+      ...job,
     });
     const resultsFile = join(out, 'results.json');
     if (!existsSync(resultsFile)) {
@@ -305,10 +318,14 @@ export async function measurePage({
       return result;
     }
     const results = JSON.parse(readFileSync(resultsFile, 'utf8'));
-    result.runs = runsFromResults(results, { afterOnly });
+    result.runs = runsFromResults(results, { afterOnly, ...job });
+    // perf-tools reports the pairs of the other jobs as missing; only this job's pairs count.
+    const failed = (results.pairs || []).some((pair) => inShard(pair.index, job) && pair.error);
+    let status = failed ? 'partial' : 'ok';
+    if (results.status === 'failed') status = 'failed';
     result.engine = {
-      status: results.status,
-      error: results.error ? String(results.error).slice(0, 500) : undefined,
+      status,
+      error: failed ? failureReason(results, job).slice(0, 500) : undefined,
       rejected: results.rejected?.length || 0,
       lighthouseVersion: results.lighthouseVersion,
       chromeVersion: results.chromeVersion,
@@ -332,7 +349,7 @@ export async function measurePage({
       .flatMap((record) => record.sourcesServed));
     result.served = (manifest.changed || []).filter((path) => served.has(path));
     if (results.status === 'failed') {
-      result.error = `perf-tools could not measure the page: ${failureReason(results).slice(0, 300)}`;
+      result.error = `perf-tools could not measure the page: ${failureReason(results, job).slice(0, 300)}`;
     } else if (artifacts.length !== keys.size || artifacts.some((record) => record.sourceError)) {
       const reason = artifacts.find((record) => record.sourceError)?.sourceError || 'missing accepted run';
       result.error = `source request metadata is unavailable: ${reason}`;

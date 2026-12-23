@@ -1,35 +1,45 @@
-import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { hodgesLehmann, wilcoxonGreater } from '../stats.js';
+import test from 'node:test';
+import { hodgesLehmann, median, midranks, wilcoxonGreater } from '../stats.js';
 
-describe('hodgesLehmann', () => {
-  it('is the median of the pairwise averages, which one outlier barely moves', () => {
-    // Averages of every two of 1, 2, 3, 100, each with itself too:
-    // 1, 1.5, 2, 2, 2.5, 3, 50.5, 51, 51.5, 100. The mean of the differences is 26.5.
-    assert.equal(hodgesLehmann([1, 2, 3, 100]), 2.75);
+test('median handles odd, even and empty samples without mutating observations', () => {
+  const values = [10, -2, 3];
+  assert.equal(median(values), 3);
+  assert.deepEqual(values, [10, -2, 3]);
+  assert.equal(median([10, -2, 3, 5]), 4);
+  assert.ok(Number.isNaN(median([])));
+});
+
+test('Hodges-Lehmann uses Walsh averages rather than the sample median or mean', () => {
+  assert.equal(hodgesLehmann([1, 2, 10]), 3.75);
+  assert.equal(hodgesLehmann([1, 2, 3, 100]), 2.75);
+  assert.equal(hodgesLehmann([-1, -2, -10]), -3.75);
+  assert.equal(hodgesLehmann([10, 10, 10, 10, -1000]), 10);
+  assert.ok(Number.isNaN(hodgesLehmann([])));
+});
+
+test('midranks average tied ranks and preserve the original observation order', () => {
+  assert.deepEqual(midranks([3, 1, 1, 4, 3]), [3.5, 1.5, 1.5, 5, 3.5]);
+});
+
+test('Wilcoxon matches hand-enumerated one-sided sign distributions', () => {
+  [
+    { differences: [1, 2, 3], n: 3, wPlus: 6, p: 1 / 8 },
+    { differences: [-1, -2, -3], n: 3, wPlus: 0, p: 1 },
+    { differences: [1, -2, 3], n: 3, wPlus: 4, p: 3 / 8 },
+  ].forEach(({ differences, ...expected }) => {
+    assert.deepEqual(wilcoxonGreater(differences), expected);
   });
 });
 
-describe('wilcoxonGreater', () => {
-  it('matches the exact one-sided p-value from R', () => {
-    // R: wilcox.test(x, y, paired = TRUE, alternative = 'greater') gives V = 40, p = 0.01953.
-    const x = [1.83, 0.50, 1.62, 2.48, 1.68, 1.88, 1.55, 3.06, 1.30];
-    const y = [0.878, 0.647, 0.598, 2.05, 1.06, 1.29, 1.06, 3.14, 1.29];
-    const result = wilcoxonGreater(x.map((value, i) => value - y[i]));
-    assert.equal(result.n, 9);
-    assert.equal(result.wPlus, 40);
-    assert.equal(result.p, 10 / 512);
-  });
+test('Wilcoxon retains exact tails with fractional and fully tied ranks', () => {
+  assert.deepEqual(wilcoxonGreater([1, -1, 2]), { n: 3, wPlus: 4.5, p: 3 / 8 });
+  assert.deepEqual(wilcoxonGreater(Array(7).fill(200)), { n: 7, wPlus: 28, p: 1 / 128 });
+});
 
-  it('needs at least five consistent pairs to reach p < 0.05', () => {
-    assert.equal(wilcoxonGreater([1, 2, 3, 4]).p, 1 / 16);
-    assert.equal(wilcoxonGreater([1, 2, 3, 4, 5]).p, 1 / 32);
-    assert.equal(wilcoxonGreater([1, 2, 3, 4, 5, 6, 7]).p, 1 / 128);
-  });
-
-  it('drops zero differences and uses midranks for ties', () => {
-    assert.deepEqual(wilcoxonGreater([0, 0]), { n: 0, wPlus: 0, p: 1 });
-    // |d| ranks: 2, 2, 2, 4; W+ = 8 and 4 of the 16 sign assignments reach 8.
-    assert.deepEqual(wilcoxonGreater([1, 1, -1, 2, 0]), { n: 4, wPlus: 8, p: 0.25 });
-  });
+test('Wilcoxon ignores nonfinite values and near-zero differences', () => {
+  const result = wilcoxonGreater([0, 1e-10, NaN, Infinity, -Infinity, 1, -2, 3]);
+  assert.deepEqual(result, { n: 3, wPlus: 4, p: 3 / 8 });
+  assert.deepEqual(wilcoxonGreater([0, -0, 1e-10, NaN]), { n: 0, wPlus: 0, p: 1 });
+  assert.deepEqual(wilcoxonGreater([1e-10], { zero: 0 }), { n: 1, wPlus: 1, p: 1 / 2 });
 });

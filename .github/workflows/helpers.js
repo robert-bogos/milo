@@ -5,52 +5,60 @@ const repo = process.env.REPO_NAME || ''; // example repo name: milo
 const auth = process.env.GH_TOKEN || ''; // https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens
 const RCPDates = [
   {
-    start: new Date('2026-02-22T00:00:00-08:00'),
-    end: new Date('2026-03-01T00:00:00-08:00'),
-  },
-  {
-    start: new Date('2026-03-12T11:00:00-07:00'),
-    end: new Date('2026-03-12T14:00:00-07:00'),
-  },
-  {
-    start: new Date('2026-04-19T00:00:00-07:00'),
-    end: new Date('2026-04-22T00:00:00-07:00'),
-  },
-  {
-    start: new Date('2026-05-24T11:00:00-07:00'),
-    end: new Date('2026-05-30T00:00:00-07:00'),
-  },
-  {
-    start: new Date('2026-06-11T11:00:00-07:00'),
-    end: new Date('2026-06-11T14:00:00-07:00'),
-  },
-  {
-    start: new Date('2026-06-29T00:00:00-07:00'),
-    end: new Date('2026-07-05T00:00:00-07:00'),
-  },
-  {
-    start: new Date('2026-08-23T00:00:00-07:00'),
-    end: new Date('2026-08-30T00:00:00-07:00'),
-  },
-  {
-    start: new Date('2026-09-10T11:00:00-07:00'),
-    end: new Date('2026-09-10T14:00:00-07:00'),
-  },
-  {
-    start: new Date('2026-11-10T00:00:00-08:00'),
-    end: new Date('2026-11-12T23:59:59-08:00'),
-  },
-  {
-    start: new Date('2026-11-22T00:00:00-08:00'),
-    end: new Date('2026-11-29T00:00:00-08:00'),
-  },
-  {
     start: new Date('2026-12-09T11:00:00-08:00'),
     end: new Date('2026-12-09T14:00:00-08:00'),
   },
   {
-    start: new Date('2026-12-14T00:00:00-08:00'),
-    end: new Date('2027-01-02T00:00:00-08:00'),
+    start: new Date('2026-12-13T00:00:00-08:00'),
+    end: new Date('2027-01-03T00:00:00-08:00'),
+  },
+  {
+    start: new Date('2027-02-28T00:00:00-08:00'),
+    end: new Date('2027-03-07T00:00:00-08:00'),
+  },
+  {
+    start: new Date('2027-03-18T11:00:00-07:00'),
+    end: new Date('2027-03-18T14:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-03-21T00:00:00-07:00'),
+    end: new Date('2027-03-26T00:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-05-30T00:00:00-07:00'),
+    end: new Date('2027-06-06T00:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-06-17T11:00:00-07:00'),
+    end: new Date('2027-06-17T14:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-07-04T00:00:00-07:00'),
+    end: new Date('2027-07-11T00:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-08-29T00:00:00-07:00'),
+    end: new Date('2027-08-31T00:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-09-16T11:00:00-07:00'),
+    end: new Date('2027-09-16T14:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-09-26T00:00:00-07:00'),
+    end: new Date('2027-10-07T00:00:00-07:00'),
+  },
+  {
+    start: new Date('2027-11-28T00:00:00-08:00'),
+    end: new Date('2027-12-05T00:00:00-08:00'),
+  },
+  {
+    start: new Date('2027-12-15T11:00:00-08:00'),
+    end: new Date('2027-12-15T14:00:00-08:00'),
+  },
+  {
+    start: new Date('2027-12-19T00:00:00-08:00'),
+    end: new Date('2028-01-02T00:00:00-08:00'),
   },
 ];
 
@@ -173,23 +181,37 @@ const addFiles = ({ pr, github, owner, repo }) =>
       return pr;
     });
 
-const getChecks = ({ pr, github, owner, repo }) =>
-  github.rest.checks
-    .listForRef({ owner, repo, ref: pr.head.sha })
-    .then(({ data }) => {
-      const checksByName = data.check_runs.reduce((map, check) => {
-        if (
-          !map.has(check.name) ||
-          new Date(map.get(check.name).completed_at) <
-            new Date(check.completed_at)
-        ) {
-          map.set(check.name, check);
-        }
-        return map;
-      }, new Map());
-      pr.checks = Array.from(checksByName.values());
-      return pr;
+// This GitHub Actions check name is reserved for the advisory performance result.
+// Do not reuse it for required jobs: they would also be excluded from this merge gate.
+const isAdvisoryPerformanceCheck = (check) =>
+  check.app?.slug === 'github-actions' && check.name === 'Performance check';
+
+const getChecks = async ({ pr, github, owner, repo }) => {
+  const checks = [];
+  let page = 1;
+  let hasMore = true;
+  while (hasMore) {
+    const { data } = await github.rest.checks.listForRef({
+      owner, repo, ref: pr.head.sha, per_page: 100, page,
     });
+    checks.push(...data.check_runs);
+    hasMore = data.check_runs.length === 100;
+    page += 1;
+  }
+  const checksByName = checks.reduce((map, check) => {
+    if (isAdvisoryPerformanceCheck(check)) return map;
+    if (
+      !map.has(check.name) ||
+      new Date(map.get(check.name).completed_at) <
+        new Date(check.completed_at)
+    ) {
+      map.set(check.name, check);
+    }
+    return map;
+  }, new Map());
+  pr.checks = Array.from(checksByName.values());
+  return pr;
+};
 
 const getReviews = ({ pr, github, owner, repo }) =>
   github.rest.pulls
