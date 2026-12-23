@@ -13,9 +13,9 @@ A pull request shows a single **Performance check**
 published by [`performance-check.yaml`](../workflows/performance-check.yaml). The existing
 [`label-zero-impact.yaml`](../workflows/label-zero-impact.yaml) PR automation requests it on the
 default branch. It starts [`performance-measure.yaml`](../workflows/performance-measure.yaml) on
-the PR's base branch and exits; [`performance-publish.yaml`](../workflows/performance-publish.yaml)
-handles `workflow_run` completion and reuses the trusted coordinator to update the same check.
-No runner waits for measurement. The publication and measuring jobs run on trusted
+the PR's base branch and exits. After all measurement/report jobs finish, a short notification
+job dispatches the same trusted publisher to update the check. No runner waits for measurement.
+The publication and measuring jobs run on trusted
 default/base commits rather than the PR head, so they do not add more PR performance checks.
 
 | Job | What it does |
@@ -24,7 +24,7 @@ default/base commits rather than the PR head, so they do not add more PR perform
 | Measure (three jobs per page and device) | perf-tools loads the selected page in 10 counterbalanced cold pairs (AB, BA…), a fresh Chrome and profile per load, and invalid loads retried. Mobile uses Lighthouse 13.6.0 mobile defaults with real DevTools throttling (Slow 4G, 4× CPU); desktop uses Lighthouse's desktop preset (1350×940, no CPU slowdown). The 10 pairs are split between 3 parallel jobs (pairs 1, 4, 7, 10 / 2, 5, 8 / 3, 6, 9). Pairs keep their numbers and both loads of a pair always run on the same runner. Each job first makes one unmeasured load to absorb the slower first load. perf-tools' proxy replaces the page's Milo files with the before or after versions. |
 | Pick pages to re-measure | The jobs of each page and device are combined and tested together; pages that fail are measured again on new runners. |
 | Re-measure | Same as Measure. |
-| Report | Saves the verdict, summary and optional PR comment as the `perf-report` artifact. The asynchronous publisher validates its PR/commit and updates the owned check and feedback only for the current request. The full report stays in the job summary. |
+| Report | Saves the verdict, summary and optional PR comment as the `perf-report` artifact. A separate notification job requests asynchronous publication after all measuring/reporting jobs finish. The publisher validates the source run, PR/commit, finished jobs and report before updating the owned check and feedback for the current request. The full report stays in the job summary. |
 
 - Discovery and measurement use the same URL. `martech=off` reduces noise by default, but
   Martech is left on when the PR changes Martech, MEP, or personalization code.
@@ -162,7 +162,7 @@ removed on recovery; a report skips feedback updates when its commit is no longe
 
 The check runs automatically on eligible updates to non-draft, same-repository PRs against
 `stage` that touch `libs/`, including pushes, ready-for-review, and description/base edits.
-The label-automation hook, `performance-check.yaml`, `performance-publish.yaml`, and the dispatched measurement workflow
+The label-automation hook, `performance-check.yaml`, and the dispatched measurement workflow
 definition must be installed on the repository's default branch: GitHub requires that for
 dispatch and completion events. Measurement tooling and its reusable shard workflow must also
 be available on `stage`. A missing base-branch measurement workflow is reported as skipped, never
@@ -181,7 +181,13 @@ request job has only Pull-requests-read and Actions-write; it does not check out
 Request errors produce a workflow warning and a failed step, without failing the advisory job or
 changing the labeling result. If the initial request fails, a performance check may not exist yet.
 The trusted publisher needs Checks-write, Actions-write
-and Pull-requests-write; measurement/report generation stays read-only. Publication is serialized
+and Pull-requests-write; measurement/report generation stays read-only. Only the isolated
+completion-notification job gets Actions-write, without checking out code. Completion uses an
+explicit dispatch instead of depending on `workflow_run` from a token-dispatched child workflow.
+The `workflow_run` listener remains a fallback for direct user-dispatched measurements.
+If notification reaches the publisher while its source workflow is still finishing, the publisher
+requires every other job to have completed and uses those GitHub-reported job outcomes; it never
+waits on a runner or treats unfinished measurements as complete. Publication is serialized
 per PR and reconciles the latest request so superseded queued events cannot publish an old
 verdict or lose a newer request. Do not register this advisory check as required branch protection.
 
