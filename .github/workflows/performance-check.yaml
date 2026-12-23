@@ -3,8 +3,8 @@ name: Performance
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && format('Performance request for PR #{0} at {1}', inputs.pr, inputs.head_sha) || format('Publish {0}', github.event.workflow_run.display_title) }}
 
-# The existing PR automation dispatches this short, trusted publisher on the default branch.
-# Measurement completion wakes it again; no runner waits for the measurement.
+# PR automation dispatches this short trusted coordinator on the default branch.
+# The separate completion publisher reuses it; no runner waits for measurement.
 on:
   workflow_dispatch:
     inputs:
@@ -14,9 +14,7 @@ on:
       head_sha:
         description: Pull request commit to measure
         required: true
-  workflow_run:
-    workflows: [Performance measurement]
-    types: [completed]
+  workflow_call:
 
 permissions:
   contents: read

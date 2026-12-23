@@ -1,0 +1,20 @@
+name: Performance publisher
+
+run-name: Publish ${{ github.event.workflow_run.display_title }}
+
+on:
+  workflow_run:
+    workflows: [Performance measurement]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    uses: ./.github/workflows/performance-check.yaml
+    permissions:
+      actions: write
+      checks: write
+      contents: read
+      pull-requests: write

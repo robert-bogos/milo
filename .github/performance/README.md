@@ -13,8 +13,9 @@ A pull request shows a single **Performance check**
 published by [`performance-check.yaml`](../workflows/performance-check.yaml). The existing
 [`label-zero-impact.yaml`](../workflows/label-zero-impact.yaml) PR automation requests it on the
 default branch. It starts [`performance-measure.yaml`](../workflows/performance-measure.yaml) on
-the PR's base branch and exits; `workflow_run` completion starts a short publisher to update the
-same check. No runner waits for measurement. The publication and measuring jobs run on trusted
+the PR's base branch and exits; [`performance-publish.yaml`](../workflows/performance-publish.yaml)
+handles `workflow_run` completion and reuses the trusted coordinator to update the same check.
+No runner waits for measurement. The publication and measuring jobs run on trusted
 default/base commits rather than the PR head, so they do not add more PR performance checks.
 
 | Job | What it does |
@@ -161,12 +162,19 @@ removed on recovery; a report skips feedback updates when its commit is no longe
 
 The check runs automatically on eligible updates to non-draft, same-repository PRs against
 `stage` that touch `libs/`, including pushes, ready-for-review, and description/base edits.
-The label-automation hook, `performance-check.yaml`, and the dispatched measurement workflow
+The label-automation hook, `performance-check.yaml`, `performance-publish.yaml`, and the dispatched measurement workflow
 definition must be installed on the repository's default branch: GitHub requires that for
 dispatch and completion events. Measurement tooling and its reusable shard workflow must also
 be available on `stage`. A missing base-branch measurement workflow is reported as skipped, never
 a measured pass. Other measurement-dispatch errors remain explicit infrastructure failures. Merely adding
 the coordinator on a PR or on a non-default base branch does not activate this integration.
+
+Public repositories also need an authorized Actions event policy allowing the trusted
+`pull_request_target` hook. GitHub's [default policy blocks that event](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
+before any request job starts. Authorized maintainers can manually dispatch
+`performance-check.yaml` on the default branch with `pr` and `head_sha` inputs to validate
+measurement and publication without changing that policy; this does not validate the automatic
+PR trigger.
 
 The label job keeps its existing Contents-read and Pull-requests-write permissions. A separate
 request job has only Pull-requests-read and Actions-write; it does not check out repository code.
