@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { cancelPerformanceRequest, finishPerformanceCheck, resolvePerformanceReport, startPerformanceCheck } from '../github.js';
+
+const repository = 'example/milo';
+const number = '42';
+const headSha = 'a'.repeat(40);
+const root = `/repos/${repository}`;
+
+function fixture() {
+  const state = { checks: [], runs: new Map(), dispatches: 0 };
+  const response = (value, status = 200) => {
+    const json = async () => structuredClone(value);
+    return { ok: status < 400, status, json };
+  };
+  const fetchImpl = async (target, options) => {
+    const { pathname: path } = new URL(target);
+    const { method } = options;
+    const body = options.body && JSON.parse(options.body);
+    if (method === 'GET' && path === `${root}/pulls/${number}`) {
+      return response({
+        state: 'open',
+        draft: false,
+        changed_files: 1,
+        base: { ref: 'stage' },
+        head: { sha: headSha, repo: { full_name: repository } },
+      });
+    }
+    if (method === 'GET' && path === `${root}/pulls/${number}/files`) {
+      return response([{ filename: 'libs/utils/utils.js' }]);
+    }
+    if (method === 'GET' && path === `${root}/commits/${headSha}/check-runs`) {
+      return response({ check_runs: state.checks });
+    }
+    if (method === 'POST' && path === `${root}/check-runs`) {
+      const check = { ...body, id: 700, app: { slug: 'github-actions' } };
+      check.details_url = `https://github.com/${repository}/runs/${check.id}`;
+      state.checks.push(check);
+      return response(check, 201);
+    }
+    if (path === `${root}/check-runs/700`) {
+      const [check] = state.checks;
+      if (method === 'PATCH') {
+        Object.assign(check, body);
+        check.details_url = `https://github.com/${repository}/runs/${check.id}`;
+      } else assert.equal(method, 'GET');
+      return response(check);
+    }
+    if (method === 'GET' && path === `${root}/contents/.github/workflows/performance-measure.yaml`) {
+      return response({ type: 'file' });
+    }
+    if (method === 'POST' && path === `${root}/actions/workflows/performance-measure.yaml/dispatches`) {
+      const id = 2000 + state.dispatches;
+      state.dispatches += 1;
+      state.runs.set(id, {
+        id,
+        event: 'workflow_dispatch',
+        path: '.github/workflows/performance-measure.yaml',
+        head_branch: 'stage',
+        repository: { full_name: repository },
+        head_repository: { full_name: repository },
+        status: 'queued',
+        conclusion: null,
+        display_title: `Performance PR #${number} [check 700; request ${body.inputs.request_id}]`,
+      });
+      return response({ workflow_run_id: id }, 200);
+    }
+    const run = /^\/repos\/example\/milo\/actions\/runs\/(\d+)(\/cancel)?$/.exec(path);
+    if (run) {
+      const value = state.runs.get(Number(run[1]));
+      assert.ok(value, `Unknown measurement: ${path}`);
+      if (run[2]) {
+        assert.equal(method, 'POST');
+        Object.assign(value, { status: 'completed', conclusion: 'cancelled' });
+        return response(null, 202);
+      }
+      assert.equal(method, 'GET');
+      return response(value);
+    }
+    if (method === 'GET' && path === `${root}/issues/${number}/comments`) return response([]);
+    throw new Error(`Unexpected API request: ${method} ${path}`);
+  };
+  state.options = {
+    repository, number, headSha, requestId: '1000:1', token: 'test-token', fetchImpl, log: () => {},
+  };
+  state.complete = (id = 2000) => {
+    const value = state.runs.get(id);
+    Object.assign(value, { status: 'completed', conclusion: 'success' });
+    return structuredClone(value);
+  };
+  state.report = {
+    repository, pullRequest: Number(number), headSha, status: 'pass', body: 'No regression', comment: null,
+  };
+  return state;
+}
+
+test('dispatch and publication retain run identity when Actions rewrites details_url', async () => {
+  const state = fixture();
+  await startPerformanceCheck(state.options);
+  assert.equal(state.checks[0].details_url, `https://github.com/${repository}/runs/700`);
+  assert.equal(state.checks[0].external_id, `milo-performance:${number}:1000:1:2000`);
+  await startPerformanceCheck(state.options);
+  assert.equal(state.dispatches, 1, 'The same request must not dispatch another measurement');
+  const completedRun = state.complete();
+  const context = await resolvePerformanceReport({ ...state.options, completedRun });
+  assert.equal(context.runId, '2000');
+  await finishPerformanceCheck({ ...state.options, context, report: state.report });
+  assert.equal(state.checks[0].conclusion, 'success');
+  assert.equal(state.checks[0].status, 'completed');
+});
+
+test('stale completions cannot relink or publish a newer request; cancellation uses owned metadata', async () => {
+  const state = fixture();
+  await startPerformanceCheck(state.options);
+  const completedRun = state.complete();
+  const context = await resolvePerformanceReport({ ...state.options, completedRun });
+  const newer = { ...state.options, requestId: '1001:1' };
+  await startPerformanceCheck(newer);
+  assert.equal(state.dispatches, 2);
+  assert.equal(state.checks[0].external_id, `milo-performance:${number}:1001:1:2001`);
+  await finishPerformanceCheck({ ...state.options, context, report: state.report });
+  assert.equal(state.checks[0].status, 'in_progress');
+  assert.equal(await resolvePerformanceReport({ ...newer, completedRun }), null);
+  assert.equal(state.checks[0].external_id, `milo-performance:${number}:1001:1:2001`);
+  await cancelPerformanceRequest(newer);
+  assert.equal(state.checks[0].conclusion, 'cancelled');
+  assert.equal(state.runs.get(2001).conclusion, 'cancelled');
+});
+
+test('a completed measurement repairs older ownership metadata without a usable details_url', async () => {
+  const state = fixture();
+  await startPerformanceCheck(state.options);
+  state.checks[0].external_id = `milo-performance:${number}:1000:1`;
+  const completedRun = state.complete();
+  const context = await resolvePerformanceReport({ ...state.options, completedRun });
+  assert.equal(context.runId, '2000');
+  assert.equal(state.checks[0].external_id, `milo-performance:${number}:1000:1:2000`);
+});

@@ -59,9 +59,11 @@ function ownerId(number, requestId) {
   return `${CHECK_OWNER}${positiveId(number)}:${requestId}`;
 }
 
-function ownsCheck(check, number) {
-  return check.name === CHECK_NAME && check.app?.slug === 'github-actions'
-    && new RegExp(`^${CHECK_OWNER}${positiveId(number)}:[1-9]\\d*:[1-9]\\d*$`).test(check.external_id || '');
+function checkOwner(check, number) {
+  if (check?.name !== CHECK_NAME || check.app?.slug !== 'github-actions') return null;
+  const match = new RegExp(`^${CHECK_OWNER}${positiveId(number)}:([1-9]\\d*:[1-9]\\d*)(?::([1-9]\\d*))?$`)
+    .exec(check.external_id || '');
+  return match ? { requestId: match[1], runId: match[2] || null } : null;
 }
 
 function eligible(pr, repository) {
@@ -71,7 +73,12 @@ function eligible(pr, repository) {
 
 const runUrl = (repository, id) => `https://github.com/${repository}/actions/runs/${positiveId(id)}`;
 
-function measurementRunId(repository, url) {
+function measurementRunId(repository, check, number) {
+  const owner = checkOwner(check, number);
+  if (!owner) return null;
+  // Actions can replace details_url with its own check URL.
+  if (owner.runId) return owner.runId;
+  const url = check.details_url;
   const prefix = `https://github.com/${repository}/actions/runs/`;
   const id = url?.startsWith(prefix) ? url.slice(prefix.length) : '';
   return /^[1-9]\d*$/.test(id) ? id : null;
@@ -91,7 +98,7 @@ async function latestCheck({ repository, number, headSha, ...options }) {
   const checks = [];
   for (let page = 1; ; page += 1) {
     const data = await request(`/repos/${repository}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(CHECK_NAME)}&filter=all&per_page=100&page=${page}`, options);
-    checks.push(...data.check_runs.filter((check) => ownsCheck(check, number)));
+    checks.push(...data.check_runs.filter((check) => checkOwner(check, number)));
     if (data.check_runs.length < 100) break;
   }
   return checks.sort((a, b) => b.id - a.id)[0];
@@ -160,14 +167,15 @@ export async function startPerformanceCheck({
   }
   const previous = await latestCheck({ repository, number, headSha, ...options });
   if (previous) {
-    const prior = previous.external_id.split(':').slice(-2).map(BigInt);
+    const previousOwner = checkOwner(previous, number);
+    const prior = previousOwner.requestId.split(':').map(BigInt);
     const next = requestId.split(':').map(BigInt);
     if (prior[0] > next[0] || (prior[0] === next[0] && prior[1] > next[1])) {
       log('Not restarting performance measurement for an older request.');
       return;
     }
-    if (previous.external_id === externalId
-      && (previous.status === 'completed' || measurementRunId(repository, previous.details_url))) {
+    if (previousOwner.requestId === requestId
+      && (previous.status === 'completed' || measurementRunId(repository, previous, number))) {
       log('This performance request was already handled.');
       return;
     }
@@ -223,7 +231,10 @@ export async function startPerformanceCheck({
       },
     });
     const url = runUrl(repository, dispatched.workflow_run_id);
-    await updateCheck({ ...current, body: { details_url: url } });
+    await updateCheck({
+      ...current,
+      body: { details_url: url, external_id: `${externalId}:${positiveId(dispatched.workflow_run_id)}` },
+    });
     log(`Measurement requested: ${url}`);
   } catch (error) {
     try {
@@ -246,7 +257,8 @@ export async function resolvePerformanceReport(parameters) {
     const origin = measurementRequest(completedRun, repository);
     if (!origin || origin.number !== String(number)) throw new Error('Invalid performance completion request');
     const check = await request(`/repos/${repository}/check-runs/${origin.checkId}`, options);
-    if (!ownsCheck(check, number)) throw new Error('The performance run does not own this check');
+    const checkIdentity = checkOwner(check, number);
+    if (!checkIdentity) throw new Error('The performance run does not own this check');
     if (!eligible(pr, repository) || check.head_sha !== pr.head.sha) {
       await completeCheck({ repository, checkId: check.id, ...options }, {
         conclusion: 'cancelled',
@@ -254,27 +266,30 @@ export async function resolvePerformanceReport(parameters) {
         summary: 'The pull request changed or is no longer eligible. This result was not published.',
       });
     } else {
-      const linked = measurementRunId(repository, check.details_url);
-      if (check.external_id === ownerId(number, origin.requestId)
+      const linked = measurementRunId(repository, check, number);
+      if (checkIdentity.requestId === origin.requestId
         && (!linked || BigInt(completedRun.id) > BigInt(linked))) {
         // Recover a dispatch whose HTTP response was lost after GitHub accepted it.
         await updateCheck({
           repository,
           checkId: check.id,
           ...options,
-          body: { details_url: runUrl(repository, completedRun.id) },
+          body: {
+            details_url: runUrl(repository, completedRun.id),
+            external_id: `${ownerId(number, origin.requestId)}:${positiveId(completedRun.id)}`,
+          },
         });
       }
     }
   }
   if (!eligible(pr, repository)) return null;
   const check = await latestCheck({ repository, number, headSha: pr.head.sha, ...options });
-  const runId = measurementRunId(repository, check?.details_url);
+  const runId = measurementRunId(repository, check, number);
   if (!runId) return null;
   const run = await request(`/repos/${repository}/actions/runs/${runId}`, options);
   const owner = measurementRequest(run, repository);
   if (!owner || owner.number !== String(number) || owner.checkId !== String(check.id)
-    || check.external_id !== ownerId(number, owner.requestId)) {
+    || checkOwner(check, number).requestId !== owner.requestId) {
     throw new Error('The measurement run does not match the current performance request');
   }
   if (run.status !== 'completed') {
@@ -307,8 +322,8 @@ export async function finishPerformanceCheck(parameters) {
     repository, number, headSha, checkId, requestId, runUrl: url,
   } = context;
   const check = await request(`/repos/${repository}/check-runs/${positiveId(checkId)}`, options);
-  if (!ownsCheck(check, number) || check.external_id !== ownerId(number, requestId)
-    || measurementRunId(repository, check.details_url) !== context.runId) {
+  if (checkOwner(check, number)?.requestId !== requestId
+    || measurementRunId(repository, check, number) !== context.runId) {
     log('Not publishing an obsolete performance request.');
     return;
   }
@@ -369,9 +384,9 @@ export async function cancelPerformanceRequest({
   const check = checkId
     ? await request(`/repos/${repository}/check-runs/${positiveId(checkId)}`, options)
     : await latestCheck({ repository, number, headSha, ...options });
-  if (!check || check.status === 'completed' || !ownsCheck(check, number)
-    || check.external_id !== ownerId(number, requestId)) return;
-  const runId = measurementRunId(repository, check.details_url);
+  if (!check || check.status === 'completed'
+    || checkOwner(check, number)?.requestId !== requestId) return;
+  const runId = measurementRunId(repository, check, number);
   if (runId) {
     const run = await request(`/repos/${repository}/actions/runs/${runId}`, options);
     if (run.status !== 'completed') {
