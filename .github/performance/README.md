@@ -244,13 +244,25 @@ They use Node's built-in runner in the independent, path-filtered
 Tests job and browser suite are unchanged. No Chrome, perf-tools installation or production
 requests are needed.
 
-The reworked dispatch, reusable shard workflow and neutral publication still need one hosted pass
-and one neutral run on an owned fork before activation. Once publication is authorized, install
-the trusted workflows on that fork's default branch and `stage`, then open same-repository PRs
-against `stage`: a harmless edit to a loaded runtime file for the pass, and an unexercised runtime
-change without a demo for the neutral demo-needed result. Verify the owned check's conclusion,
-current-head attribution and expected comment behavior, and retain both run links. Local tests
-and the historical runs below do not replace this evidence. Fork PRs against upstream remain excluded.
+Fresh December 23 controls on the owned fork exercised request dispatch, the reusable shard
+workflow and automatic completion publication:
+
+| Control | Measurement | Published check | Publisher |
+| --- | --- | --- | --- |
+| Comment-only change in loaded runtime code | [Pass run](https://github.com/robert-bogos/milo/actions/runs/51357149883) | [success](https://github.com/robert-bogos/milo/pull/49/checks?check_run_id=158640946266) | [Successful callback](https://github.com/robert-bogos/milo/actions/runs/51360807139) |
+| Unexercised runtime module without a demo | [Demo-needed run](https://github.com/robert-bogos/milo/actions/runs/51359399831) | [neutral](https://github.com/robert-bogos/milo/pull/50/checks?check_run_id=158675368370) | [Successful callback](https://github.com/robert-bogos/milo/actions/runs/51360872298) |
+
+Both discovered all 15 catalog pages on mobile and desktop. The pass measured three URLs on both
+devices in 18 shard jobs, with ten usable LCP and CLS pairs per page/device, complete changed-file
+coverage and no PR comment. The neutral control successfully discovered 30 unaffected page/devices,
+measured none and published one demo-needed comment. Check ownership and current-head attribution
+were verified. A separate cancellation control also automatically published a cancelled check.
+
+The initial coordinators were dispatched manually because the public fork's default
+`pull_request_target` policy blocks its PR hook; no policy was changed. Measurement notification
+and final publication ran automatically, without an idle watcher runner. These controls validate
+the measurement/publication flow, not the fork's automatic PR trigger. Fork PRs against upstream
+remain excluded.
 
 Historical test pull requests on a fork (GitHub-hosted `ubuntu-latest` runners, November 2026)
 added fixed delays calibrated from the pages' LCP. The following table is an offline regrade of
