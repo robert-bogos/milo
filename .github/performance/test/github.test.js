@@ -136,3 +136,12 @@ test('a completed measurement repairs older ownership metadata without a usable 
   assert.equal(context.runId, '2000');
   assert.equal(state.checks[0].external_id, `milo-performance:${number}:1000:1:2000`);
 });
+
+test('a queued run may lack its rendered title, but a completed run must identify its request', async () => {
+  const state = fixture();
+  await startPerformanceCheck(state.options);
+  state.runs.get(2000).display_title = 'Performance measurement';
+  assert.equal(await resolvePerformanceReport(state.options), null);
+  state.complete();
+  await assert.rejects(resolvePerformanceReport(state.options), /does not match/);
+});
