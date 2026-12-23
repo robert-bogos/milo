@@ -227,7 +227,7 @@ alternatives have not replaced the current coverage, sample counts or thresholds
 
 ## Validation
 
-Run the offline statistics, core-decision and CLI regression tests with Node 24 and Git:
+Run the offline statistics, core-decision, CLI and publication regression tests with Node 24 and Git:
 
 ```sh
 npm --prefix .github/performance test

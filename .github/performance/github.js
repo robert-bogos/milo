@@ -287,14 +287,14 @@ export async function resolvePerformanceReport(parameters) {
   const runId = measurementRunId(repository, check, number);
   if (!runId) return null;
   const run = await request(`/repos/${repository}/actions/runs/${runId}`, options);
+  if (run.status !== 'completed') {
+    log('The latest performance measurement is still running.');
+    return null;
+  }
   const owner = measurementRequest(run, repository);
   if (!owner || owner.number !== String(number) || owner.checkId !== String(check.id)
     || checkOwner(check, number).requestId !== owner.requestId) {
     throw new Error('The measurement run does not match the current performance request');
-  }
-  if (run.status !== 'completed') {
-    log('The latest performance measurement is still running.');
-    return null;
   }
   return {
     repository,
