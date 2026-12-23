@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { cancelPerformanceRequest, finishPerformanceCheck, resolvePerformanceReport, startPerformanceCheck } from '../github.js';
+import {
+  cancelPerformanceRequest, finishPerformanceCheck, readMeasurementRun,
+  resolvePerformanceReport, startPerformanceCheck,
+} from '../github.js';
 
 const repository = 'example/milo';
 const number = '42';
@@ -9,12 +12,18 @@ const root = `/repos/${repository}`;
 
 function fixture() {
   const state = { checks: [], runs: new Map(), dispatches: 0 };
+  state.jobs = [
+    { name: 'Find affected pages', status: 'completed', conclusion: 'success' },
+    { name: 'Report', status: 'completed', conclusion: 'success' },
+    { name: 'Notify the performance publisher', status: 'in_progress', conclusion: null },
+  ];
   const response = (value, status = 200) => {
     const json = async () => structuredClone(value);
     return { ok: status < 400, status, json };
   };
   const fetchImpl = async (target, options) => {
-    const { pathname: path } = new URL(target);
+    const url = new URL(target);
+    const { pathname: path } = url;
     const { method } = options;
     const body = options.body && JSON.parse(options.body);
     if (method === 'GET' && path === `${root}/pulls/${number}`) {
@@ -64,6 +73,12 @@ function fixture() {
         display_title: `Performance PR #${number} [check 700; request ${body.inputs.request_id}]`,
       });
       return response({ workflow_run_id: id }, 200);
+    }
+    if (method === 'GET' && /\/actions\/runs\/\d+\/jobs$/.test(path)) {
+      assert.equal(url.searchParams.get('filter'), 'latest');
+      const start = (Number(url.searchParams.get('page')) - 1) * 100;
+      const jobs = state.jobs.slice(start, start + 100);
+      return response({ total_count: state.jobs.length, jobs });
     }
     const run = /^\/repos\/example\/milo\/actions\/runs\/(\d+)(\/cancel)?$/.exec(path);
     if (run) {
@@ -144,4 +159,49 @@ test('a queued run may lack its rendered title, but a completed run must identif
   assert.equal(await resolvePerformanceReport(state.options), null);
   state.complete();
   await assert.rejects(resolvePerformanceReport(state.options), /does not match/);
+});
+
+test('a completion dispatch publishes finished measurements without waiting for its notification job', async () => {
+  const state = fixture();
+  await startPerformanceCheck(state.options);
+  const completedRun = await readMeasurementRun({ ...state.options, runId: '2000' });
+  const options = { ...state.options, completedRun, reportReady: true };
+  const context = await resolvePerformanceReport(options);
+  assert.equal(context.conclusion, 'success');
+  assert.equal(state.runs.get(2000).status, 'queued', 'The source workflow need not have closed yet');
+  await finishPerformanceCheck({ ...state.options, context, report: state.report });
+  assert.equal(state.checks[0].conclusion, 'success');
+});
+
+test('notification cannot publish while another job is unfinished or without a finished report job', async () => {
+  for (const change of [
+    (state) => { state.jobs[1].status = 'in_progress'; },
+    (state) => { state.jobs.splice(1, 1); },
+    (state) => { state.jobs.pop(); },
+    (state) => { state.jobs.push({ name: 'Measure page', status: 'in_progress' }); },
+  ]) {
+    const state = fixture();
+    await startPerformanceCheck(state.options);
+    change(state);
+    const completedRun = state.runs.get(2000);
+    await assert.rejects(
+      resolvePerformanceReport({ ...state.options, completedRun, reportReady: true }),
+      /before the measurement jobs finished/,
+    );
+    assert.equal(state.checks[0].status, 'in_progress');
+  }
+});
+
+test('early completion notifications preserve cancelled and timed-out measurement outcomes', async () => {
+  for (const outcome of ['cancelled', 'timed_out']) {
+    const state = fixture();
+    await startPerformanceCheck(state.options);
+    state.jobs[0].conclusion = outcome;
+    state.jobs[1].conclusion = 'skipped';
+    const completedRun = state.runs.get(2000);
+    const options = { ...state.options, completedRun, reportReady: true };
+    const context = await resolvePerformanceReport(options);
+    await finishPerformanceCheck({ ...state.options, context, reportError: 'Report not produced' });
+    assert.equal(state.checks[0].conclusion, outcome);
+  }
 });

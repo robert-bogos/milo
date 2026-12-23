@@ -4,6 +4,7 @@ const API = 'https://api.github.com';
 const BOT_LOGIN = 'github-actions[bot]';
 const CHECK_NAME = 'Performance check';
 const MEASUREMENT_WORKFLOW = '.github/workflows/performance-measure.yaml';
+const NOTIFICATION_JOB = 'Notify the performance publisher';
 const CHECK_OWNER = 'milo-performance:';
 
 async function request(path, { token, method = 'GET', body, fetchImpl = fetch }) {
@@ -92,6 +93,37 @@ export function measurementRequest(run, repository) {
   }
   const match = /^Performance PR #([1-9]\d*) \[check ([1-9]\d*); request ([1-9]\d*:[1-9]\d*)\]$/.exec(run.display_title);
   return match ? { number: match[1], checkId: match[2], requestId: match[3] } : null;
+}
+
+export async function readMeasurementRun({ repository, runId, ...options }) {
+  const run = await request(`/repos/${repository}/actions/runs/${positiveId(runId)}`, options);
+  if (!measurementRequest(run, repository)) throw new Error('Missing owned performance completion metadata');
+  return run;
+}
+
+async function finishedMeasurementConclusion({ repository, runId, ...options }) {
+  const jobs = [];
+  for (let page = 1; ; page += 1) {
+    const batch = await request(`/repos/${repository}/actions/runs/${positiveId(runId)}/jobs?filter=latest&per_page=100&page=${page}`, options);
+    jobs.push(...batch.jobs);
+    if (batch.jobs.length < 100) {
+      if (batch.total_count > jobs.length) throw new Error('Could not inspect every performance job');
+      break;
+    }
+  }
+  const notifications = jobs.filter((job) => job.name === NOTIFICATION_JOB);
+  const measured = jobs.filter((job) => job.name !== NOTIFICATION_JOB);
+  if (notifications.length !== 1
+    || !measured.some((job) => job.name === 'Find affected pages')
+    || !measured.some((job) => job.name === 'Report')
+    || measured.some((job) => job.status !== 'completed')) {
+    throw new Error('Performance publication was requested before the measurement jobs finished');
+  }
+  const outcomes = measured.map((job) => job.conclusion);
+  if (outcomes.includes('timed_out')) return 'timed_out';
+  if (outcomes.includes('cancelled')) return 'cancelled';
+  return outcomes.every((outcome) => ['success', 'neutral', 'skipped'].includes(outcome))
+    ? 'success' : 'failure';
 }
 
 async function latestCheck({ repository, number, headSha, ...options }) {
@@ -251,7 +283,9 @@ export async function startPerformanceCheck({
 }
 
 export async function resolvePerformanceReport(parameters) {
-  const { repository, number, completedRun, log = console.log, ...options } = parameters;
+  const {
+    repository, number, completedRun, reportReady = false, log = console.log, ...options
+  } = parameters;
   const pr = await pullRequest({ repository, number, ...options });
   if (completedRun) {
     const origin = measurementRequest(completedRun, repository);
@@ -287,7 +321,7 @@ export async function resolvePerformanceReport(parameters) {
   const runId = measurementRunId(repository, check, number);
   if (!runId) return null;
   const run = await request(`/repos/${repository}/actions/runs/${runId}`, options);
-  if (run.status !== 'completed') {
+  if (run.status !== 'completed' && !(reportReady && String(completedRun?.id) === runId)) {
     log('The latest performance measurement is still running.');
     return null;
   }
@@ -296,6 +330,8 @@ export async function resolvePerformanceReport(parameters) {
     || checkOwner(check, number).requestId !== owner.requestId) {
     throw new Error('The measurement run does not match the current performance request');
   }
+  const conclusion = run.status === 'completed' ? run.conclusion
+    : await finishedMeasurementConclusion({ repository, runId, ...options });
   return {
     repository,
     number: String(number),
@@ -304,7 +340,7 @@ export async function resolvePerformanceReport(parameters) {
     requestId: owner.requestId,
     runId,
     runUrl: runUrl(repository, runId),
-    conclusion: run.conclusion,
+    conclusion,
   };
 }
 
