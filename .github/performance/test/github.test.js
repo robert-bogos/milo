@@ -42,15 +42,18 @@ function fixture() {
       return response({ check_runs: state.checks });
     }
     if (method === 'POST' && path === `${root}/check-runs`) {
-      const check = { ...body, id: 700, app: { slug: 'github-actions' } };
+      const check = { ...body, id: 700 + state.checks.length, conclusion: null, app: { slug: 'github-actions' } };
       check.details_url = `https://github.com/${repository}/runs/${check.id}`;
       state.checks.push(check);
       return response(check, 201);
     }
-    if (path === `${root}/check-runs/700`) {
-      const [check] = state.checks;
+    const checkMatch = /\/check-runs\/(\d+)$/.exec(path);
+    if (checkMatch) {
+      const check = state.checks.find((candidate) => candidate.id === Number(checkMatch[1]));
+      assert.ok(check, `Unknown check: ${path}`);
       if (method === 'PATCH') {
         Object.assign(check, body);
+        if (check.conclusion) check.status = 'completed';
         check.details_url = `https://github.com/${repository}/runs/${check.id}`;
       } else assert.equal(method, 'GET');
       return response(check);
@@ -70,7 +73,7 @@ function fixture() {
         head_repository: { full_name: repository },
         status: 'queued',
         conclusion: null,
-        display_title: `Performance PR #${number} [check 700; request ${body.inputs.request_id}]`,
+        display_title: `Performance PR #${number} [check ${body.inputs.check_id}; request ${body.inputs.request_id}]`,
       });
       return response({ workflow_run_id: id }, 200);
     }
@@ -140,6 +143,33 @@ test('stale completions cannot relink or publish a newer request; cancellation u
   await cancelPerformanceRequest(newer);
   assert.equal(state.checks[0].conclusion, 'cancelled');
   assert.equal(state.runs.get(2001).conclusion, 'cancelled');
+});
+
+test('retrying a completed result creates a fresh pending check', async () => {
+  for (const conclusion of ['success', 'neutral', 'cancelled']) {
+    const state = fixture();
+    await startPerformanceCheck(state.options);
+    const completedRun = state.complete();
+    const obsolete = await resolvePerformanceReport({ ...state.options, completedRun });
+    Object.assign(state.checks[0], { status: 'completed', conclusion });
+    const previous = structuredClone(state.checks[0]);
+    const options = { ...state.options, requestId: '1001:1' };
+    await startPerformanceCheck(options);
+    await startPerformanceCheck(options);
+    assert.equal(state.dispatches, 2);
+    assert.equal(state.checks.length, 2);
+    assert.deepEqual(state.checks[0], previous);
+    assert.equal(state.checks[1].status, 'in_progress');
+    assert.equal(state.checks[1].conclusion, null);
+    assert.equal(state.checks[1].external_id, `milo-performance:${number}:1001:1:2001`);
+    await finishPerformanceCheck({ ...state.options, context: obsolete, report: state.report });
+    assert.deepEqual(state.checks[0], previous);
+    assert.equal(await resolvePerformanceReport({ ...options, completedRun }), null);
+    const completed = state.complete(2001);
+    const context = await resolvePerformanceReport({ ...options, completedRun: completed });
+    await finishPerformanceCheck({ ...options, context, report: state.report });
+    assert.equal(state.checks[1].conclusion, 'success');
+  }
 });
 
 test('a completed measurement repairs older ownership metadata without a usable details_url', async () => {
