@@ -3530,3 +3530,5 @@ export function loadLana(options = {}) {
 }
 
 export const reloadPage = () => window.location.reload();
+
+// MWPW-213684 asynchronous pass control: no runtime behavior change.
